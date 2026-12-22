@@ -1,0 +1,193 @@
+From b245272fe833c063d0b0c0585fbc105dbda7f113 Mon Sep 17 00:00:00 2001
+From: momonja <7668694+momonja@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:32:22 +0900
+Subject: [PATCH 2/2] engram-graft: experiment controls (scrambled rows,
+ prefill only)
+
+LLAMA_ENGRAM_SCRAMBLE=<seed> sends every row id through a fixed one-to-one
+map inside its bucket, so the adapter reads real rows that belong to other
+n-grams. LLAMA_ENGRAM_PREFILL_ONLY=1 skips the lookup for tokens decoded one
+at a time (generation); only prompt processing reads the table.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/llama-engram-graft.cpp  | 50 ++++++++++++++++++++++++++++++++++---
+ src/llama-engram-graft.h    |  8 ++++++
+ src/models/muse-glimmer.cpp | 13 +++++++++-
+ 3 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/src/llama-engram-graft.cpp b/src/llama-engram-graft.cpp
+index b65b671..85d48ec 100644
+--- a/src/llama-engram-graft.cpp
++++ b/src/llama-engram-graft.cpp
+@@ -385,6 +385,11 @@ struct llama_engram_graft::impl {
+     float  scale = 1.0f;
+     FILE * trace = nullptr;
+ 
++    // experiment controls
++    bool                  prefill_only = false;
++    std::vector<uint64_t> scramble_mul; // [table][n_cols], empty when off
++    std::vector<uint64_t> scramble_add;
++
+     mutable std::mutex       mutex;
+     llama_engram_graft_stats stats;
+ 
+@@ -522,6 +527,30 @@ std::unique_ptr<llama_engram_graft> llama_engram_graft::init_from_env(const llam
+ 
+     p.scale = (float) env_num("LLAMA_ENGRAM_SCALE", 1.0);
+ 
++    p.prefill_only = env_num("LLAMA_ENGRAM_PREFILL_ONLY", 0) != 0;
++    if (p.prefill_only) {
++        LLAMA_LOG_WARN("%s: LLAMA_ENGRAM_PREFILL_ONLY: generated tokens get no look-up\n", __func__);
++    }
++
++    // row -> (row * a + b) mod prime inside every bucket: one-to-one because the bucket size is prime
++    uint64_t seed = (uint64_t) env_num("LLAMA_ENGRAM_SCRAMBLE", 0);
++    if (seed != 0) {
++        auto next = [&seed]() { // splitmix64
++            uint64_t z = (seed += 0x9E3779B97F4A7C15ull);
++            z = (z ^ (z >> 30))*0xBF58476D1CE4E5B9ull;
++            z = (z ^ (z >> 27))*0x94D049BB133111EBull;
++            return z ^ (z >> 31);
++        };
++        for (const uint64_t prime : p.primes) {
++            if (prime < 5 || prime > UINT32_MAX) {
++                throw std::runtime_error("engram graft: LLAMA_ENGRAM_SCRAMBLE needs 32-bit bucket sizes");
++            }
++            p.scramble_mul.push_back(2 + next() % (prime - 3));
++            p.scramble_add.push_back(next() % prime);
++        }
++        LLAMA_LOG_WARN("%s: LLAMA_ENGRAM_SCRAMBLE: the rows of every bucket are shuffled (control experiment)\n", __func__);
++    }
++
+     const char * trace_path = getenv("LLAMA_ENGRAM_TRACE");
+     if (trace_path && *trace_path) {
+         p.trace = fopen(trace_path, "ab");
+@@ -534,6 +563,7 @@ const std::vector<int> & llama_engram_graft::layers() const { return pimpl->laye
+ uint32_t llama_engram_graft::n_cols()   const { return pimpl->n_cols; }
+ uint32_t llama_engram_graft::head_dim() const { return pimpl->head_dim; }
+ float    llama_engram_graft::scale()    const { return pimpl->scale; }
++bool     llama_engram_graft::prefill_only() const { return pimpl->prefill_only; }
+ 
+ size_t llama_engram_graft::history_bytes() const {
+     // more than the largest window, so a window never reaches the cut
+@@ -554,6 +584,12 @@ void llama_engram_graft::count_dead() {
+     pimpl->stats.dead++;
+ }
+ 
++void llama_engram_graft::count_skipped() {
++    std::lock_guard<std::mutex> lock(pimpl->mutex);
++    pimpl->stats.positions++;
++    pimpl->stats.skipped++;
++}
++
+ bool llama_engram_graft::lookup(const std::string & text, bool whole, const std::vector<int> & tables, int64_t * rows) {
+     auto & p = *pimpl;
+     std::lock_guard<std::mutex> lock(p.mutex);
+@@ -614,6 +650,8 @@ bool llama_engram_graft::lookup(const std::string & text, bool whole, const std:
+         const uint64_t * mult  = p.multipliers.data() + (size_t) table*p.ngram_size;
+         const uint64_t * prime = p.primes.data()      + (size_t) table*p.n_cols;
+         const uint64_t * off   = p.offsets.data()     + (size_t) table*p.n_cols;
++        const uint64_t * s_mul = p.scramble_mul.empty() ? nullptr : p.scramble_mul.data() + (size_t) table*p.n_cols;
++        const uint64_t * s_add = p.scramble_add.empty() ? nullptr : p.scramble_add.data() + (size_t) table*p.n_cols;
+         int64_t * out = rows + ti*p.n_cols;
+         uint64_t rolling = 0;
+         for (uint32_t shift = 0; shift < p.ngram_size; ++shift) {
+@@ -623,7 +661,11 @@ bool llama_engram_graft::lookup(const std::string & text, bool whole, const std:
+             if (shift >= 1) {
+                 const uint32_t col = (shift - 1)*p.n_heads;
+                 for (uint32_t h = 0; h < p.n_heads; ++h) {
+-                    out[col + h] = (int64_t) (rolling % prime[col + h] + off[col + h]);
++                    uint64_t local = rolling % prime[col + h];
++                    if (s_mul) {
++                        local = (local*s_mul[col + h] + s_add[col + h]) % prime[col + h];
++                    }
++                    out[col + h] = (int64_t) (local + off[col + h]);
+                 }
+             }
+         }
+@@ -702,10 +744,10 @@ size_t llama_engram_graft::cache_bytes() const {
+ 
+ void llama_engram_graft::print_stats() const {
+     const llama_engram_graft_stats s = stats();
+-    const uint64_t lookups = s.positions - s.dead - s.partial_utf8;
+-    LLAMA_LOG_INFO("engram graft: %llu positions, %llu look-ups (%llu dead, %llu partial utf-8, %llu capped), %.2f encodes and %.1f us per look-up\n",
++    const uint64_t lookups = s.positions - s.dead - s.partial_utf8 - s.skipped;
++    LLAMA_LOG_INFO("engram graft: %llu positions, %llu look-ups (%llu dead, %llu partial utf-8, %llu skipped, %llu capped), %.2f encodes and %.1f us per look-up\n",
+         (unsigned long long) s.positions, (unsigned long long) lookups, (unsigned long long) s.dead,
+-        (unsigned long long) s.partial_utf8, (unsigned long long) s.capped,
++        (unsigned long long) s.partial_utf8, (unsigned long long) s.skipped, (unsigned long long) s.capped,
+         lookups ? (double) s.encodes/lookups : 0.0, lookups ? (double) s.t_bridge_us/lookups : 0.0);
+     LLAMA_LOG_INFO("engram graft: %llu rows, %llu read from the file (%.1f%% from the cache), %.1f us per look-up, row cache %.1f MiB\n",
+         (unsigned long long) s.rows, (unsigned long long) s.rows_read,
+diff --git a/src/llama-engram-graft.h b/src/llama-engram-graft.h
+index 8490fc5..918aa15 100644
+--- a/src/llama-engram-graft.h
++++ b/src/llama-engram-graft.h
+@@ -26,10 +26,16 @@ struct llama_vocab;
+ //   LLAMA_ENGRAM_THREADS    read threads, default 16
+ //   LLAMA_ENGRAM_SCALE      multiplies the adapter output, default 1 (0 leaves the model unchanged)
+ //   LLAMA_ENGRAM_TRACE      append every look-up to this file (debug)
++// controls for experiments:
++//   LLAMA_ENGRAM_SCRAMBLE   seed (not 0): send every row id through a fixed one-to-one shuffle of its hash
++//                           bucket, so an n-gram still always gets the same rows, but those of another n-gram
++//   LLAMA_ENGRAM_PREFILL_ONLY  1: look up only positions that are decoded together with other tokens of
++//                           their sequence (the prompt), not the tokens generated one at a time
+ 
+ struct llama_engram_graft_stats {
+     uint64_t positions    = 0; // look-ups asked for
+     uint64_t dead         = 0; // control / embedding token, nothing to look up
++    uint64_t skipped      = 0; // left out by LLAMA_ENGRAM_PREFILL_ONLY
+     uint64_t partial_utf8 = 0; // text ends inside a character
+     uint64_t encodes      = 0; // donor tokenizer calls
+     uint64_t capped       = 0; // window hit its limit before the tail settled
+@@ -51,6 +57,7 @@ public:
+     uint32_t head_dim() const;               // values per row
+     uint32_t n_feat()   const { return n_cols()*head_dim(); }
+     float    scale()    const;
++    bool     prefill_only() const;
+ 
+     // a look-up needs the text since the last break, or at least this many bytes of it
+     size_t history_bytes() const;
+@@ -66,6 +73,7 @@ public:
+ 
+     // one position without a look-up
+     void count_dead();
++    void count_skipped();
+ 
+     // dst: [n * head_dim()] dequantized rows
+     void fetch(const int64_t * rows, size_t n, float * dst);
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 8d9e4a6..aff55d8 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -149,6 +149,15 @@ void llm_graph_input_engram_graft::set_input(const llama_ubatch * ubatch) {
+     std::vector<const std::string *> pieces;
+     std::string text;
+ 
++    // experiment control: a token decoded alone in its sequence is a generated one
++    std::vector<int32_t> n_seq_tokens;
++    if (graft.prefill_only()) {
++        n_seq_tokens.assign(LLAMA_MAX_SEQ, 0);
++        for (int64_t i = 0; i < n_tokens; ++i) {
++            n_seq_tokens[ubatch->seq_id[i][0]]++;
++        }
++    }
++
+     int64_t n_seen = 0;
+     for (int64_t i = 0; i < n_tokens && n_seen < n_out; ++i) {
+         if (n_out != n_tokens && !ubatch->output[i]) {
+@@ -161,7 +170,9 @@ void llm_graph_input_engram_graft::set_input(const llama_ubatch * ubatch) {
+         const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
+ 
+         bool found = false;
+-        if (!is_embd && graft.token_bytes(ubatch->token[i])) {
++        if (!n_seq_tokens.empty() && n_seq_tokens[seq_id] < 2) {
++            graft.count_skipped();
++        } else if (!is_embd && graft.token_bytes(ubatch->token[i])) {
+             // the text before the position, back to the last token that is not text
+             pieces.clear();
+             size_t bytes = 0;
+-- 
+2.43.0
+

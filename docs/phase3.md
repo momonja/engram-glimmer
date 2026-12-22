@@ -25,6 +25,8 @@ export LLAMA_ENGRAM_DONOR=~/models/DeepSeek-V4.1-Flash-1214-GGUF/vocab-only/Deep
 | `LLAMA_ENGRAM_THREADS` | 読み出しスレッド数 | 16 |
 | `LLAMA_ENGRAM_SCALE` | アダプタの出力に掛ける倍率（0 で無効と同じ出力） | 1 |
 | `LLAMA_ENGRAM_TRACE` | 引いた行 ID を追記するファイル（検証用） | なし |
+| `LLAMA_ENGRAM_SCRAMBLE` | 0 以外の種を与えると、行 ID をバケット内の一対一写像で入れ替える（対照実験用） | なし |
+| `LLAMA_ENGRAM_PREFILL_ONLY` | 1 にすると、1 トークンずつ処理する生成中は表を引かない（実験用） | なし |
 
 ## 実装
 

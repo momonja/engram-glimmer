@@ -15,6 +15,7 @@ DeepSeek-V4.1-Flash の Engram（n-gram ハッシュ表、196.6B 値）を Muse 
 | 2 | アダプタ（射影とゲート）の学習と評価 | 完了（[docs/phase2.md](docs/phase2.md)） |
 | 3 | llama.cpp への統合（C++ のブリッジと SSD リーダ） | 完了（[docs/phase3.md](docs/phase3.md)） |
 | 4 | DFlash-2 採択率の計測、長時間運用、常駐サービス化 | 未着手 |
+| - | 質問応答ベンチマーク（128 問 × 4 構成） | 完了（[docs/benchmark.md](docs/benchmark.md)） |
 
 ## 現在の到達点
 
@@ -22,6 +23,8 @@ DeepSeek-V4.1-Flash の Engram（n-gram ハッシュ表、196.6B 値）を Muse 
   表は RAM にもページキャッシュにも載らない。生成速度は 8.2 → 7.9 トークン/秒。
 - 効果は小さい。未使用の Wikipedia 記事で損失が 2.096 → 2.074 nats/トークン（約 1.1%）。
   行を入れ替えた表では改善しないので Engram の中身に由来するが、最尤トークンの正解率はほぼ変わらない。
+- 質問応答のベンチマーク（HLE-Gold、GPQA-Diamond、MMLU-ProX-JA、AA-Omniscience の計 128 問）では効果を検出できなかった。
+  正答率は無改造 46.09%、移植 45.31% で、同じ構成を 2 回走らせたときのばらつきより差が小さい（[docs/benchmark.md](docs/benchmark.md)）。
 - 使い方は [docs/phase3.md](docs/phase3.md)、評価の詳細と対照実験は [docs/phase2.md](docs/phase2.md)。
 
 ## 構成
@@ -41,6 +44,7 @@ DeepSeek-V4.1-Flash の Engram（n-gram ハッシュ表、196.6B 値）を Muse 
 | `tools/build_engram_features.py`, `tokenize_corpus.py`, `fetch_corpus.py` | 学習・評価データの作成 |
 | `tools/export_adapter_gguf.py` | 学習結果を llama.cpp 用の GGUF に変換 |
 | `tools/check_runtime.sh`, `check_runtime.py` | llama.cpp の実行結果を参照実装と突き合わせる |
+| `tools/bench/` | 質問応答ベンチマーク（問題の抽出、実行、採点、判定の見直し、集計） |
 | `tools/` のその他 | Phase 0・1 の計測・取得・検証スクリプト |
 | `patches/llama.cpp/` | llama.cpp への変更（本家 `2cd6e67` に対するパッチ） |
 
