@@ -3,7 +3,7 @@
 llama.cpp に統合し、Muse Glimmer の推論中に Engram の表を SSD から引いて、学習済みアダプタ経由で出力に反映できるようになった。
 `llama-cli` での対話生成まで動作を確認した。
 
-- 変更は `~/develop/llama.cpp` のローカルブランチ `engram-glimmer`（本家 `2cd6e67` の上に 1 コミット）。
+- 変更は `~/develop/llama.cpp` のローカルブランチ `engram-glimmer`（本家 `2cd6e67` の上に 2 コミット。2 つ目は実験用の切り替え）。
 - 同じ内容のパッチを [patches/llama.cpp/](../patches/llama.cpp/) に置いた。
 
 ## 使い方
