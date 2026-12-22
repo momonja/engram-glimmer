@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Fetch plain-text Wikipedia articles (CC BY-SA) as a small development corpus."""
+"""Fetch plain-text Wikipedia articles (CC BY-SA) as a small development corpus.
+
+Also writes two held-out sets of a different kind of text than the training data:
+eval_books_ja.txt (Japanese Wikibooks textbooks, CC BY-SA) and, with --docs-dir, eval_docs_en.txt
+(the Markdown files of a directory, e.g. llama.cpp/docs).
+"""
 
 import argparse
 import json
@@ -29,27 +34,58 @@ EVAL_TITLES = {
 }
 
 
-def fetch(lang: str, title: str) -> str:
-    query = urllib.parse.urlencode({"action": "query", "prop": "extracts", "explaintext": 1, "format": "json",
-                                    "redirects": 1, "titles": title})
-    req = urllib.request.Request(f"https://{lang}.wikipedia.org/w/api.php?{query}", headers={"User-Agent": "engram-glimmer-dev"})
+# Japanese Wikibooks: long pages under these title prefixes (school textbooks, law, cooking)
+BOOK_PREFIXES = ["中学校社会", "高等学校日本史", "高等学校世界史", "高等学校理科", "民法", "料理本"]
+BOOK_PAGES_PER_PREFIX = 4
+
+
+def api(site: str, **params) -> dict:
+    query = urllib.parse.urlencode({**params, "format": "json"})
+    req = urllib.request.Request(f"https://{site}/w/api.php?{query}", headers={"User-Agent": "corpus-fetch/0.1"})
     for attempt in range(6):
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
-                pages = json.load(resp)["query"]["pages"]
-            return next(iter(pages.values())).get("extract", "")
+                return json.load(resp)
         except urllib.error.HTTPError as err:
             if err.code != 429:
                 raise
             time.sleep(float(err.headers.get("Retry-After") or 5 * (attempt + 1)))
-    raise IOError(f"rate limited: {lang} {title}")
+    raise IOError(f"rate limited: {site}")
+
+
+def fetch(lang: str, title: str, project: str = "wikipedia") -> str:
+    pages = api(f"{lang}.{project}.org", action="query", prop="extracts", explaintext=1, redirects=1, titles=title)
+    return next(iter(pages["query"]["pages"].values())).get("extract", "")
+
+
+def fetch_books(out_path: str) -> None:
+    texts = []
+    for prefix in BOOK_PREFIXES:
+        listed = api("ja.wikibooks.org", action="query", list="allpages", apprefix=prefix, apminsize=30000,
+                     apnamespace=0, apfilterredir="nonredirects", aplimit=BOOK_PAGES_PER_PREFIX)
+        for page in listed["query"]["allpages"]:
+            text = fetch("ja", page["title"], "wikibooks")
+            print(f"  wikibooks {page['title']}: {len(text)} chars")
+            texts.append(text)
+            time.sleep(1.5)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n\n".join(texts))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("out_dir")
+    ap.add_argument("--docs-dir", help="directory whose *.md files become eval_docs_en.txt")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
+    books = os.path.join(args.out_dir, "eval_books_ja.txt")
+    if not os.path.exists(books):
+        fetch_books(books)
+    docs = os.path.join(args.out_dir, "eval_docs_en.txt")
+    if args.docs_dir and not os.path.exists(docs):
+        names = sorted(n for n in os.listdir(args.docs_dir) if n.endswith(".md"))
+        with open(docs, "w", encoding="utf-8") as f:
+            f.write("\n\n".join(open(os.path.join(args.docs_dir, n), encoding="utf-8").read() for n in names))
     jobs = [(f"wiki_{lang}.txt", lang, titles) for lang, titles in TITLES.items()]
     jobs += [(f"eval_wiki_{lang}.txt", lang, titles) for lang, titles in EVAL_TITLES.items()]
     for name, lang, titles in jobs:

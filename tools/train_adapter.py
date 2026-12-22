@@ -27,19 +27,20 @@ from engram_glimmer.weights import load_bf16, load_gguf_matrix
 class Corpus:
     """Row-aligned arrays of one or more corpora, concatenated."""
 
-    def __init__(self, data_dir: str, names: list[str], layers: list[int], chunk: int, part: str = "all"):
+    def __init__(self, data_dir: str, names: list[str], layers: list[int], chunk: int, part: str = "all",
+                 engram_dir: str = "engram"):
         hidden, tokens, keep, engram = [], [], [], {layer: [] for layer in layers}
         for name in names:
             tok = np.fromfile(os.path.join(data_dir, "tokens", f"{name}.i32"), dtype="<i4")
             n = len(tok)
             lo, hi = {"all": (0, n), "first": (0, n // 2 // chunk * chunk), "second": (n // 2 // chunk * chunk, n)}[part]
             h = np.memmap(os.path.join(data_dir, "hidden", f"{name}.final.f16"), dtype=np.float16, mode="r").reshape(n, -1)
-            rows = np.load(os.path.join(data_dir, "engram", f"{name}.rows.npy"), mmap_mode="r")
+            rows = np.load(os.path.join(data_dir, engram_dir, f"{name}.rows.npy"), mmap_mode="r")
             hidden.append(torch.from_numpy(np.ascontiguousarray(h[lo:hi])))
             tokens.append(torch.from_numpy(tok[lo:hi].astype(np.int64)))
             keep.append(torch.from_numpy(np.asarray(rows[lo:hi, 0, 0] >= 0)))
             for layer in layers:
-                e = np.load(os.path.join(data_dir, "engram", f"{name}.e{layer}.f16.npy"), mmap_mode="r")
+                e = np.load(os.path.join(data_dir, engram_dir, f"{name}.e{layer}.f16.npy"), mmap_mode="r")
                 engram[layer].append(torch.from_numpy(np.ascontiguousarray(e[lo:hi])))
             # a position predicts the next token of its own chunk; the last one of a chunk has none
             assert lo % chunk == 0
@@ -64,7 +65,7 @@ class Corpus:
 
 @torch.no_grad()
 def evaluate(adapter, head, corpus: Corpus, device, batch: int, mode: str, seed: int = 0) -> dict:
-    total, count, gate_sum, gate_n = 0.0, 0, {}, 0
+    total, count, gate_sum, gate_n, losses = 0.0, 0, {}, 0, []
     gen = torch.Generator().manual_seed(seed)
     for i in range(0, len(corpus.valid), batch):
         idx = corpus.valid[i : i + batch]
@@ -79,9 +80,11 @@ def evaluate(adapter, head, corpus: Corpus, device, batch: int, mode: str, seed:
                 gate_sum[name] = gate_sum.get(name, 0.0) + float((module.gate(x, e[name]) * keep).sum())
             gate_n += len(idx)
             x = adapter(x, e, keep)
-        total += float(F.cross_entropy(head(x), target, reduction="sum"))
+        loss = F.cross_entropy(head(x), target, reduction="none")
+        losses.append(loss.cpu())
+        total += float(loss.sum())
         count += len(idx)
-    out = {"nll": total / count, "tokens": count}
+    out = {"nll": total / count, "tokens": count, "losses": torch.cat(losses)}
     if gate_n:
         out["mean_gate"] = {k: round(v / gate_n, 4) for k, v in gate_sum.items()}
     return out
@@ -90,6 +93,7 @@ def evaluate(adapter, head, corpus: Corpus, device, batch: int, mode: str, seed:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--engram-dir", default="engram", help="subdirectory of the data dir with the row features")
     ap.add_argument("--recipient", required=True)
     ap.add_argument("--donor-gguf", required=True)
     ap.add_argument("--donor-dir", required=True, help="directory with the partial donor safetensors")
@@ -100,10 +104,13 @@ def main() -> None:
     ap.add_argument("--rank", type=int, default=256)
     ap.add_argument("--train-value", choices=["none", "q", "all"], default="q")
     ap.add_argument("--train-rows", choices=["true", "mismatched"], default="true")
+    ap.add_argument("--center", action="store_true",
+                    help="subtract the average value vector, so the adapter cannot add the same vector everywhere")
     ap.add_argument("--epochs", type=float, default=2.0)
     ap.add_argument("--batch", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--lr-value", type=float, default=1e-5)
+    ap.add_argument("--lr-gate", type=float, help="for the gate projections P_h and P_e (default: --lr)")
     ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--max-train-tokens", type=int, default=0)
@@ -131,17 +138,30 @@ def main() -> None:
         modules[str(layer)] = TableModule(torch.from_numpy(w_value.copy()), torch.from_numpy(q), args.rank, args.train_value)
     adapter = GraftAdapter(modules).to(device)
 
-    train = Corpus(args.data_dir, args.train, args.layers, args.chunk)
-    dev = Corpus(args.data_dir, args.heldout, args.layers, args.chunk, "first")
-    test = Corpus(args.data_dir, args.heldout, args.layers, args.chunk, "second")
+    train = Corpus(args.data_dir, args.train, args.layers, args.chunk, engram_dir=args.engram_dir)
+    dev = Corpus(args.data_dir, args.heldout, args.layers, args.chunk, "first", args.engram_dir)
+    test = Corpus(args.data_dir, args.heldout, args.layers, args.chunk, "second", args.engram_dir)
     if args.max_train_tokens:
         train.valid = train.valid[: args.max_train_tokens]
+    if args.center:
+        sample = train.valid[torch.randperm(len(train.valid), generator=torch.Generator().manual_seed(1))[:200_000]]
+        sample = sample[train.keep[sample]]
+        with torch.no_grad():
+            for layer, module in adapter.tables.items():
+                total = torch.zeros_like(module.u_mean, dtype=torch.float64)
+                for i in range(0, len(sample), 4096):
+                    e = train.engram[int(layer)][sample[i : i + 4096]].to(device).float()
+                    total += module.unit_value(e).double().sum(0)
+                module.u_mean.copy_((total / len(sample)).float())
     print(json.dumps({"train_positions": len(train.valid), "dev_positions": len(dev.valid), "test_positions": len(test.valid),
                       "trainable_params": sum(p.numel() for p in adapter.parameters() if p.requires_grad)}), flush=True)
 
-    value_params = [p for n, p in adapter.named_parameters() if p.requires_grad and (n.endswith("qn") or n.endswith("w_value"))]
-    other_params = [p for n, p in adapter.named_parameters() if p.requires_grad and not (n.endswith("qn") or n.endswith("w_value"))]
-    groups = [{"params": other_params, "lr": args.lr}]
+    named = [(n.rsplit(".", 1)[-1], p) for n, p in adapter.named_parameters() if p.requires_grad]
+    value_params = [p for n, p in named if n in ("qn", "w_value")]
+    gate_params = [p for n, p in named if n in ("p_h", "p_e")]
+    other_params = [p for n, p in named if n in ("alpha", "s", "b")]
+    assert len(value_params) + len(gate_params) + len(other_params) == len(named)
+    groups = [{"params": other_params, "lr": args.lr}, {"params": gate_params, "lr": args.lr_gate or args.lr}]
     if value_params:
         groups.append({"params": value_params, "lr": args.lr_value})
     opt = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
@@ -175,8 +195,23 @@ def main() -> None:
                               "alpha": {k: round(float(m.alpha), 4) for k, m in adapter.tables.items()},
                               "min": round((time.time() - t0) / 60, 1)}), flush=True)
 
+    def paired(a: torch.Tensor, b: torch.Tensor, corpus: Corpus) -> dict:
+        """Mean of a - b per token, with a standard error over chunks (tokens of a chunk are not independent)."""
+        diff = (a - b).double()
+        chunk_id = corpus.valid // args.chunk
+        _, inverse = torch.unique(chunk_id, return_inverse=True)
+        n_chunks = int(inverse.max()) + 1
+        sums = torch.zeros(n_chunks, dtype=torch.float64).index_add_(0, inverse, diff)
+        counts = torch.zeros(n_chunks, dtype=torch.float64).index_add_(0, inverse, torch.ones_like(diff))
+        # ratio estimator: mean = sum(sums) / sum(counts); linearized standard error over chunks
+        mean = float(sums.sum() / counts.sum())
+        resid = sums - mean * counts
+        se = float(torch.sqrt(n_chunks / (n_chunks - 1) * (resid**2).sum()) / counts.sum())
+        return {"mean": round(mean, 5), "se": round(se, 5), "chunks": n_chunks}
+
     adapter.load_state_dict(best_state)
     report = {"config": {k: v for k, v in vars(args).items() if k not in ("recipient", "donor_gguf", "donor_dir")}}
+    kept_losses = {}
     for name, corpus in (("dev", dev), ("test", test)):
         base = evaluate(adapter, head, corpus, device, args.batch, "base")
         true = evaluate(adapter, head, corpus, device, args.batch, "true")
@@ -190,13 +225,18 @@ def main() -> None:
             "mismatched_minus_base": round(mism["nll"] - base["nll"], 5),
             "base_ppl": round(float(np.exp(base["nll"])), 4),
             "true_rows_ppl": round(float(np.exp(true["nll"])), 4),
+            "true_minus_base_paired": paired(true["losses"], base["losses"], corpus),
+            "true_minus_mismatched_paired": paired(true["losses"], mism["losses"], corpus),
             "mean_gate_true": true.get("mean_gate"),
             "mean_gate_mismatched": mism.get("mean_gate"),
         }
+        kept_losses[name] = true["losses"].numpy()
     print(json.dumps(report, indent=2), flush=True)
     if args.out:
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
         torch.save({"state": best_state, "layers": args.layers, "rank": args.rank, "report": report}, args.out)
+        # per-token losses with the true rows, to compare two adapters token by token
+        np.savez(os.path.splitext(args.out)[0] + ".nll.npz", **kept_losses)
 
 
 if __name__ == "__main__":

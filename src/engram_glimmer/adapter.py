@@ -4,7 +4,7 @@ Injection point: after the recipient's output norm, i.e. the input of its LM hea
 
     value = W_value e                     donor projection of the fetched rows (5120)
     u     = value / rms(value)            as the donor's own final norm would see it
-    v     = Qn u                          carried into the recipient's LM-head input space (6656)
+    v     = Qn (u - u_mean)               carried into the recipient's LM-head input space (6656)
     gate  = sigmoid(s * <P_h n(x), P_e n(e)> / sqrt(r) + b)   how well the look-up fits this context
                                           (n = divide by the root mean square)
     x'    = x + alpha * gate * v
@@ -12,6 +12,11 @@ Injection point: after the recipient's output norm, i.e. the input of its LM hea
 W_value starts as the donor's own wkv value rows. Qn starts as the least-squares map that keeps
 the donor's logits on the tokens both models share: head_recipient @ (Q u) ~ head_donor @ u.
 alpha starts at 0, so an untrained adapter leaves the model unchanged.
+
+u_mean is the average of u over the training text (zero unless asked for). Without it the adapter
+can add the same vector at every position, which improves held-out loss a lot by fitting the kind
+of text it was trained on and has nothing to do with what the rows say. With it, what the adapter
+adds averages out to zero unless it depends on the rows.
 """
 
 from __future__ import annotations
@@ -50,10 +55,14 @@ class TableModule(nn.Module):
         self.s = nn.Parameter(torch.tensor(1.0))
         self.b = nn.Parameter(torch.tensor(0.0))
         self.alpha = nn.Parameter(torch.tensor(0.0))
+        self.register_buffer("u_mean", torch.zeros(w_value.shape[0]))
         self.rank = rank
 
+    def unit_value(self, e: torch.Tensor) -> torch.Tensor:
+        return _rms_norm(e @ self.w_value.T)
+
     def value(self, e: torch.Tensor) -> torch.Tensor:
-        return _rms_norm(e @ self.w_value.T) @ self.qn.T
+        return (self.unit_value(e) - self.u_mean) @ self.qn.T
 
     def gate(self, x: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         dot = ((_rms_norm(x) @ self.p_h.T) * (_rms_norm(e) @ self.p_e.T)).sum(-1) / self.rank**0.5
@@ -97,5 +106,28 @@ def load_adapter(path: str) -> tuple[GraftAdapter, dict]:
         for layer in saved["layers"]
     }
     adapter = GraftAdapter(modules)
-    adapter.load_state_dict(state)
+    missing = adapter.load_state_dict(state, strict=False)  # adapters saved before u_mean existed
+    assert not missing.unexpected_keys and all(k.endswith("u_mean") for k in missing.missing_keys)
     return adapter, saved
+
+
+def runtime_tensors(module: TableModule) -> dict[str, np.ndarray]:
+    """One table's adapter as the llama.cpp runtime wants it: the scalars folded into the matrices.
+
+        v    = readout.weight @ rms_norm(value.weight @ rows) + readout.bias
+        gate = sigmoid(sum((gate_h.weight @ rms_norm(x)) * (gate_e.weight @ rms_norm(rows))) + gate_b.weight)
+        x   += gate * v
+    """
+    get = lambda t: t.detach().float().cpu().numpy()
+    alpha, s, b = float(module.alpha), float(module.s), float(module.b)
+    qn, u_mean = get(module.qn), get(module.u_mean)
+    out = {
+        "value.weight": get(module.w_value),
+        "readout.weight": alpha * qn,
+        "gate_h.weight": get(module.p_h) * (s / module.rank**0.5),
+        "gate_e.weight": get(module.p_e),
+        "gate_b.weight": np.array([b], dtype=np.float32),
+    }
+    if np.any(u_mean):
+        out["readout.bias"] = (-alpha * (qn @ u_mean)).astype(np.float32)
+    return out

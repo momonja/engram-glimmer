@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Export a trained graft adapter as a GGUF shard for the llama.cpp branch (give it with --shard).
 
-The scalars are folded into the matrices, so the runtime only needs matrix products:
+The scalars are folded into the matrices (see engram_glimmer.adapter.runtime_tensors), so the
+runtime only needs matrix products:
 
     engram_graft.<layer>.value.weight     W_value                     [donor_dim, 6144]
     engram_graft.<layer>.readout.weight   alpha * Qn                  [recipient_dim, donor_dim]
+    engram_graft.<layer>.readout.bias     -alpha * Qn u_mean          [recipient_dim]  (only when centered)
     engram_graft.<layer>.gate_h.weight    s / sqrt(rank) * P_h        [rank, recipient_dim]
     engram_graft.<layer>.gate_e.weight    P_e                         [rank, 6144]
     engram_graft.<layer>.gate_b.weight    b                           [1]
@@ -15,7 +17,8 @@ import os
 import sys
 
 import numpy as np
-import torch
+
+from engram_glimmer.adapter import load_adapter, runtime_tensors
 
 
 def main() -> None:
@@ -30,26 +33,19 @@ def main() -> None:
     sys.path.insert(0, args.gguf_py)
     import gguf
 
-    saved = torch.load(args.adapter, map_location="cpu")
-    state, rank = saved["state"], saved["rank"]
+    adapter, _ = load_adapter(args.adapter)
     dtype = np.float16 if args.type == "f16" else np.float32
 
     writer = gguf.GGUFWriter(args.out, args.arch)
     writer.add_string("general.type", "adapter")
     writer.add_string("general.name", "Engram graft adapter")
-    for layer in saved["layers"]:
-        get = lambda name: state[f"tables.{layer}.{name}"].float().numpy()
-        alpha, s, b = (float(get(n)) for n in ("alpha", "s", "b"))
-        tensors = {
-            "value": get("w_value"),
-            "readout": get("qn") * alpha,
-            "gate_h": get("p_h") * (s / rank**0.5),
-            "gate_e": get("p_e"),
-        }
-        for name, array in tensors.items():
-            writer.add_tensor(f"engram_graft.{layer}.{name}.weight", np.ascontiguousarray(array.astype(dtype)))
-        writer.add_tensor(f"engram_graft.{layer}.gate_b.weight", np.array([b], dtype=np.float32))
-        print(f"layer {layer}: alpha {alpha:.4f}, s {s:.4f}, b {b:.4f}, rank {rank}")
+    for layer, module in adapter.tables.items():
+        for name, array in runtime_tensors(module).items():
+            # the matrices in the chosen type, the two small vectors always in float32
+            array = array.astype(dtype if array.ndim == 2 else np.float32)
+            writer.add_tensor(f"engram_graft.{layer}.{name}", np.ascontiguousarray(array))
+        print(f"layer {layer}: alpha {float(module.alpha):.4f}, s {float(module.s):.4f}, b {float(module.b):.4f}, "
+              f"rank {module.rank}, centered {bool(module.u_mean.abs().sum() > 0)}")
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()

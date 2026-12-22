@@ -1,0 +1,1545 @@
+From daedaecebc9024182ac64b8fd9c8fe1c75126837 Mon Sep 17 00:00:00 2001
+From: momonja <7668694+momonja@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:33:58 +0900
+Subject: [PATCH] muse-glimmer: Engram graft (donor n-gram table read from SSD)
+ and llama-engram-dump
+
+Lets a Muse Glimmer model consume the Engram table of DeepSeek-V4.1 through adapter weights.
+
+- llama-engram-graft: re-tokenizes the text before a position with the donor tokenizer
+  (trailing window that grows until the last tokens settle), hashes the donor n-grams and
+  reads the rows from the table file with O_DIRECT and a bounded row cache; the table is
+  never mapped or loaded
+- muse-glimmer: optional adapter tensors (engram_graft.<layer>.*, from an extra shard) add
+  gate * readout(value(rows)) to the input of the LM head, for output positions only
+- kv-cache: for_each_token_le() walks the tokens before a position; cells keep the token id
+  when the graft is on
+- tools/engram-dump: dumps hidden states / logits of a token stream for offline adapter
+  training and for checking the runtime against the reference implementation
+
+Enabled by LLAMA_ENGRAM_TABLE + LLAMA_ENGRAM_DONOR and --shard adapter.gguf; without them
+nothing changes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/CMakeLists.txt                |   1 +
+ src/llama-arch.cpp                |  10 +
+ src/llama-arch.h                  |   5 +
+ src/llama-engram-graft.cpp        | 714 ++++++++++++++++++++++++++++++
+ src/llama-engram-graft.h          |  84 ++++
+ src/llama-hparams.h               |   4 +
+ src/llama-kv-cache.cpp            |  25 +-
+ src/llama-kv-cache.h              |   9 +
+ src/models/models.h               |  19 +-
+ src/models/muse-glimmer.cpp       | 223 +++++++++-
+ tools/CMakeLists.txt              |   1 +
+ tools/engram-dump/CMakeLists.txt  |   4 +
+ tools/engram-dump/engram-dump.cpp | 211 +++++++++
+ 13 files changed, 1306 insertions(+), 4 deletions(-)
+ create mode 100644 src/llama-engram-graft.cpp
+ create mode 100644 src/llama-engram-graft.h
+ create mode 100644 tools/engram-dump/CMakeLists.txt
+ create mode 100644 tools/engram-dump/engram-dump.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1638cd8..7210acd 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,6 +21,7 @@ set(LLAMA_CORE_SOURCES
+     llama-hparams.cpp
+     llama-impl.cpp
+     llama-io.cpp
++    llama-engram-graft.cpp
+     llama-kv-cache.cpp
+     llama-kv-cache-iswa.cpp
+     llama-kv-cache-dsa.cpp
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index a403a45..f16fba0 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -943,6 +943,11 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_DSPARK_MASK_EMBD,                       "mask_embd" },
+     { LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,                  "markov_ctx_mix" },
+     { LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,                 "markov_ctx_norm" },
++    { LLM_TENSOR_ENGRAM_GRAFT_VALUE,                     "engram_graft.%d.value" },
++    { LLM_TENSOR_ENGRAM_GRAFT_READOUT,                   "engram_graft.%d.readout" },
++    { LLM_TENSOR_ENGRAM_GRAFT_GATE_H,                    "engram_graft.%d.gate_h" },
++    { LLM_TENSOR_ENGRAM_GRAFT_GATE_E,                    "engram_graft.%d.gate_e" },
++    { LLM_TENSOR_ENGRAM_GRAFT_GATE_B,                    "engram_graft.%d.gate_b" },
+     { LLM_TENSOR_ENGRAM_KV,                              "blk.%d.engram_kv" },
+     { LLM_TENSOR_ENGRAM_GATE,                            "blk.%d.engram_gate" },
+     { LLM_TENSOR_ENGRAM_KV_B,                            "blk.%d.engram_kv_b" },
+@@ -1393,6 +1398,11 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DSPARK_MASK_EMBD,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_ENGRAM_GRAFT_VALUE,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ENGRAM_GRAFT_READOUT,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ENGRAM_GRAFT_GATE_H,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ENGRAM_GRAFT_GATE_E,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ENGRAM_GRAFT_GATE_B,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+     {LLM_TENSOR_ENGRAM_KV,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ENGRAM_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ENGRAM_KV_B,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 196b0a6..107483a 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -946,6 +946,11 @@ enum llm_tensor {
+     LLM_TENSOR_DSPARK_MASK_EMBD,
+     LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,
+     LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,
++    LLM_TENSOR_ENGRAM_GRAFT_VALUE,   // Engram graft adapter, one set per donor table (bid = donor layer)
++    LLM_TENSOR_ENGRAM_GRAFT_READOUT,
++    LLM_TENSOR_ENGRAM_GRAFT_GATE_H,
++    LLM_TENSOR_ENGRAM_GRAFT_GATE_E,
++    LLM_TENSOR_ENGRAM_GRAFT_GATE_B,
+     LLM_TENSOR_ENGRAM_KV,
+     LLM_TENSOR_ENGRAM_GATE,
+     LLM_TENSOR_ENGRAM_KV_B,          // hy_v4_flash: bias on the fused key/value projections
+diff --git a/src/llama-engram-graft.cpp b/src/llama-engram-graft.cpp
+new file mode 100644
+index 0000000..b65b671
+--- /dev/null
++++ b/src/llama-engram-graft.cpp
+@@ -0,0 +1,714 @@
++#include "llama-engram-graft.h"
++
++#include "llama-impl.h"
++#include "llama-vocab.h"
++
++#include "ggml.h"
++#include "gguf.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <stdexcept>
++#include <thread>
++#include <unordered_map>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <fcntl.h>
++#include <unistd.h>
++#define ENGRAM_GRAFT_HAVE_PREAD 1
++#endif
++
++namespace {
++
++constexpr size_t   IO_ALIGN     = 4096;
++constexpr size_t   FIRST_WINDOW = 32;   // bytes re-tokenized first
++constexpr size_t   MAX_WINDOW   = 1024; // and at most
++constexpr uint32_t MAX_NGRAM    = 8;
++
++const char * TABLE_TENSOR = "per_layer_token_embd.weight";
++
++int64_t time_us() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++double env_num(const char * name, double def) {
++    const char * v = getenv(name);
++    return v && *v ? atof(v) : def;
++}
++
++struct gguf_deleter {
++    void operator()(gguf_context * ctx) const { gguf_free(ctx); }
++};
++using gguf_ptr = std::unique_ptr<gguf_context, gguf_deleter>;
++
++gguf_ptr open_gguf(const std::string & path) {
++    gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++    gguf_ptr ctx(gguf_init_from_file(path.c_str(), params));
++    if (!ctx) {
++        throw std::runtime_error("engram graft: failed to read " + path);
++    }
++    return ctx;
++}
++
++// an integer value or array of any width
++std::vector<int64_t> kv_ints(const gguf_context * ctx, const std::string & key) {
++    const int64_t id = gguf_find_key(ctx, key.c_str());
++    if (id < 0) {
++        throw std::runtime_error("engram graft: donor GGUF has no key " + key);
++    }
++    gguf_type    type = gguf_get_kv_type(ctx, id);
++    size_t       n    = 1;
++    const void * data = nullptr;
++    if (type == GGUF_TYPE_ARRAY) {
++        type = gguf_get_arr_type(ctx, id);
++        n    = gguf_get_arr_n(ctx, id);
++        data = gguf_get_arr_data(ctx, id);
++    } else {
++        data = gguf_get_val_data(ctx, id);
++    }
++    std::vector<int64_t> out(n);
++    for (size_t i = 0; i < n; ++i) {
++        switch (type) {
++            case GGUF_TYPE_UINT8:  out[i] = ((const uint8_t  *) data)[i]; break;
++            case GGUF_TYPE_INT8:   out[i] = ((const int8_t   *) data)[i]; break;
++            case GGUF_TYPE_UINT16: out[i] = ((const uint16_t *) data)[i]; break;
++            case GGUF_TYPE_INT16:  out[i] = ((const int16_t  *) data)[i]; break;
++            case GGUF_TYPE_UINT32: out[i] = ((const uint32_t *) data)[i]; break;
++            case GGUF_TYPE_INT32:  out[i] = ((const int32_t  *) data)[i]; break;
++            case GGUF_TYPE_UINT64: out[i] = (int64_t) ((const uint64_t *) data)[i]; break;
++            case GGUF_TYPE_INT64:  out[i] = ((const int64_t  *) data)[i]; break;
++            default: throw std::runtime_error("engram graft: key " + key + " is not an integer");
++        }
++    }
++    return out;
++}
++
++// true when the text ends inside a multi-byte character
++bool incomplete_utf8_tail(const std::string & s) {
++    const size_t n = s.size();
++    for (size_t back = 1; back <= std::min<size_t>(4, n); ++back) {
++        const uint8_t b = (uint8_t) s[n - back];
++        if ((b & 0xC0) == 0x80) {
++            continue; // continuation byte, keep looking for the lead byte
++        }
++        if (b < 0x80) {
++            return false;
++        }
++        const size_t need = (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 1;
++        return back < need;
++    }
++    return false;
++}
++
++// invalid UTF-8 becomes U+FFFD, one per maximal invalid part (what Python's errors="replace" does)
++void append_valid_utf8(std::string & out, const char * s, size_t n) {
++    static const char fffd[] = "\xEF\xBF\xBD";
++    size_t i = 0;
++    while (i < n) {
++        const uint8_t b = (uint8_t) s[i];
++        if (b < 0x80) {
++            out.push_back((char) b);
++            i++;
++            continue;
++        }
++        size_t  need = 0;
++        uint8_t lo = 0x80, hi = 0xBF; // range of the second byte
++        if (b >= 0xC2 && b <= 0xDF) {
++            need = 1;
++        } else if (b >= 0xE0 && b <= 0xEF) {
++            need = 2;
++            if (b == 0xE0) { lo = 0xA0; }
++            if (b == 0xED) { hi = 0x9F; }
++        } else if (b >= 0xF0 && b <= 0xF4) {
++            need = 3;
++            if (b == 0xF0) { lo = 0x90; }
++            if (b == 0xF4) { hi = 0x8F; }
++        }
++        size_t got = 0;
++        while (got < need && i + 1 + got < n) {
++            const uint8_t c = (uint8_t) s[i + 1 + got];
++            const bool ok = got == 0 ? (c >= lo && c <= hi) : ((c & 0xC0) == 0x80);
++            if (!ok) {
++                break;
++            }
++            got++;
++        }
++        if (need > 0 && got == need) {
++            out.append(s + i, need + 1);
++        } else {
++            out.append(fffd, 3);
++        }
++        i += 1 + got;
++    }
++}
++
++// rows of the table file, read with O_DIRECT by a few threads
++class row_reader {
++public:
++    row_reader(const std::string & path, uint64_t base, size_t row_size, int n_threads) : base(base), row_size(row_size) {
++#ifdef ENGRAM_GRAFT_HAVE_PREAD
++#ifdef O_DIRECT
++        fd = open(path.c_str(), O_RDONLY | O_DIRECT);
++        direct = fd >= 0;
++#endif
++        if (fd < 0) {
++            fd = open(path.c_str(), O_RDONLY);
++            if (fd >= 0) {
++                LLAMA_LOG_WARN("%s: direct I/O is not available for %s, rows will go through the page cache\n", __func__, path.c_str());
++#ifdef POSIX_FADV_RANDOM
++                posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
++#endif
++            }
++        }
++#endif
++        if (fd < 0) {
++            throw std::runtime_error("engram graft: failed to open " + path);
++        }
++        for (int i = 1; i < n_threads; ++i) {
++            workers.emplace_back([this]() { worker(); });
++        }
++    }
++
++    ~row_reader() {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            stop = true;
++        }
++        cv_work.notify_all();
++        for (auto & t : workers) {
++            t.join();
++        }
++#ifdef ENGRAM_GRAFT_HAVE_PREAD
++        close(fd);
++#endif
++    }
++
++    bool is_direct() const { return direct; }
++
++    // dst: [n * row_size]
++    void read(const int64_t * rows, size_t n, uint8_t * dst) {
++        if (n == 0) {
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            job_rows = rows;
++            job_dst  = dst;
++            job_n    = n;
++            job_next = 0;
++            failed   = false;
++            pending  = workers.size();
++            generation++;
++        }
++        cv_work.notify_all();
++        work();
++        std::unique_lock<std::mutex> lock(mutex);
++        cv_done.wait(lock, [this]() { return pending == 0; });
++        if (failed) {
++            throw std::runtime_error("engram graft: failed to read rows of the table");
++        }
++    }
++
++private:
++    void worker() {
++        uint64_t seen = 0;
++        while (true) {
++            {
++                std::unique_lock<std::mutex> lock(mutex);
++                cv_work.wait(lock, [&]() { return stop || generation != seen; });
++                if (stop) {
++                    return;
++                }
++                seen = generation;
++            }
++            work();
++            {
++                std::lock_guard<std::mutex> lock(mutex);
++                if (--pending == 0) {
++                    cv_done.notify_one();
++                }
++            }
++        }
++    }
++
++    void work() {
++#ifdef ENGRAM_GRAFT_HAVE_PREAD
++        const size_t buf_size = (row_size + IO_ALIGN - 1)/IO_ALIGN*IO_ALIGN + IO_ALIGN;
++        void * buf = nullptr;
++        if (posix_memalign(&buf, IO_ALIGN, buf_size) != 0) {
++            failed = true;
++            return;
++        }
++        while (true) {
++            const size_t i = job_next.fetch_add(1);
++            if (i >= job_n) {
++                break;
++            }
++            const uint64_t off   = base + (uint64_t) job_rows[i]*row_size;
++            const uint64_t start = off/IO_ALIGN*IO_ALIGN;
++            const size_t   skip  = off - start;
++            const size_t   len   = (skip + row_size + IO_ALIGN - 1)/IO_ALIGN*IO_ALIGN;
++            size_t got = 0;
++            while (got < skip + row_size) {
++                // the last block of the file can be short
++                const ssize_t r = pread(fd, (char *) buf + got, len - got, start + got);
++                if (r <= 0) {
++                    break;
++                }
++                got += r;
++                if (direct && got % IO_ALIGN != 0) {
++                    break;
++                }
++            }
++            if (got < skip + row_size) {
++                failed = true;
++                continue;
++            }
++            memcpy(job_dst + i*row_size, (const char *) buf + skip, row_size);
++        }
++        free(buf);
++#endif
++    }
++
++    int      fd = -1;
++    bool     direct = false;
++    uint64_t base;
++    size_t   row_size;
++
++    std::vector<std::thread> workers;
++    std::mutex               mutex;
++    std::condition_variable  cv_work;
++    std::condition_variable  cv_done;
++    bool     stop       = false;
++    uint64_t generation = 0;
++    size_t   pending    = 0;
++
++    const int64_t *     job_rows = nullptr;
++    uint8_t *           job_dst  = nullptr;
++    size_t              job_n    = 0;
++    std::atomic<size_t> job_next { 0 };
++    std::atomic<bool>   failed   { false };
++};
++
++// bounded cache of raw rows, second-chance eviction
++class row_cache {
++public:
++    row_cache(size_t max_bytes, size_t row_size) : row_size(row_size) {
++        // per row: the bytes, the key, the flag and the index entry
++        capacity = max_bytes/(row_size + sizeof(int64_t) + 1 + 48);
++        index.reserve(capacity);
++    }
++
++    const uint8_t * find(int64_t row) {
++        auto it = index.find(row);
++        if (it == index.end()) {
++            return nullptr;
++        }
++        used[it->second] = 1;
++        return data.data() + (size_t) it->second*row_size;
++    }
++
++    void insert(int64_t row, const uint8_t * raw) {
++        if (capacity == 0 || index.count(row)) {
++            return;
++        }
++        uint32_t slot;
++        if (keys.size() < capacity) {
++            slot = keys.size();
++            keys.push_back(row);
++            used.push_back(0);
++            data.resize(data.size() + row_size);
++        } else {
++            while (used[hand]) {
++                used[hand] = 0;
++                hand = (hand + 1) % capacity;
++            }
++            slot = hand;
++            hand = (hand + 1) % capacity;
++            index.erase(keys[slot]);
++            keys[slot] = row;
++        }
++        memcpy(data.data() + (size_t) slot*row_size, raw, row_size);
++        index.emplace(row, slot);
++    }
++
++    size_t bytes() const {
++        return data.capacity() + keys.capacity()*sizeof(int64_t) + used.capacity() + index.size()*48;
++    }
++
++private:
++    size_t row_size;
++    size_t capacity = 0;
++    size_t hand     = 0;
++    std::vector<uint8_t> data;
++    std::vector<int64_t> keys;
++    std::vector<uint8_t> used;
++    std::unordered_map<int64_t, uint32_t> index;
++};
++
++} // namespace
++
++struct llama_engram_graft::impl {
++    // donor
++    llama_model *       donor       = nullptr;
++    const llama_vocab * donor_vocab = nullptr;
++
++    // hash, see the donor's NgramHashState
++    std::vector<int>      layers;
++    uint32_t              ngram_size = 0;
++    uint32_t              n_heads    = 0; // per n-gram size
++    uint32_t              n_cols     = 0; // (ngram_size - 1) * n_heads
++    uint32_t              head_dim   = 0;
++    std::vector<uint64_t> multipliers;    // [table][ngram_size]
++    std::vector<uint64_t> primes;         // [table][n_cols]
++    std::vector<uint64_t> offsets;        // [table][n_cols], rows of the whole table
++    std::vector<int64_t>  token_map;      // donor token -> compressed id
++    uint64_t              pad_id = 0;     // compressed
++
++    // recipient
++    std::vector<std::string> pieces;
++    std::vector<uint8_t>     live;
++
++    // table
++    ggml_type                    type = GGML_TYPE_COUNT;
++    size_t                       row_size = 0;
++    std::unique_ptr<row_reader>  reader;
++    std::unique_ptr<row_cache>   cache;
++    const ggml_type_traits *     traits = nullptr;
++
++    float  scale = 1.0f;
++    FILE * trace = nullptr;
++
++    mutable std::mutex       mutex;
++    llama_engram_graft_stats stats;
++
++    // scratch
++    std::string           window;
++    std::vector<int64_t>  miss_rows;
++    std::vector<size_t>   miss_at;
++    std::vector<uint8_t>  miss_raw;
++
++    void dequantize(const uint8_t * raw, float * dst) const {
++        if (type == GGML_TYPE_F32) {
++            memcpy(dst, raw, head_dim*sizeof(float));
++        } else {
++            traits->to_float(raw, dst, head_dim);
++        }
++    }
++};
++
++llama_engram_graft::llama_engram_graft() : pimpl(std::make_unique<impl>()) {}
++
++llama_engram_graft::~llama_engram_graft() {
++    if (pimpl->stats.positions > 0) {
++        print_stats();
++    }
++    if (pimpl->trace) {
++        fclose(pimpl->trace);
++    }
++    if (pimpl->donor) {
++        llama_model_free(pimpl->donor);
++    }
++}
++
++std::unique_ptr<llama_engram_graft> llama_engram_graft::init_from_env(const llama_vocab & recipient) {
++    const char * table_path = getenv("LLAMA_ENGRAM_TABLE");
++    if (!table_path || !*table_path) {
++        return nullptr;
++    }
++    const char * donor_path = getenv("LLAMA_ENGRAM_DONOR");
++    if (!donor_path || !*donor_path) {
++        throw std::runtime_error("engram graft: LLAMA_ENGRAM_TABLE is set but LLAMA_ENGRAM_DONOR is not");
++    }
++
++    std::unique_ptr<llama_engram_graft> res(new llama_engram_graft());
++    auto & p = *res->pimpl;
++
++    // hash metadata of the donor
++    {
++        gguf_ptr ctx = open_gguf(donor_path);
++        const int64_t arch_id = gguf_find_key(ctx.get(), "general.architecture");
++        if (arch_id < 0) {
++            throw std::runtime_error("engram graft: donor GGUF has no architecture");
++        }
++        const std::string arch = gguf_get_val_str(ctx.get(), arch_id);
++        auto key = [&](const char * name) { return arch + "." + name; };
++
++        for (int64_t l : kv_ints(ctx.get(), key("ple.layers"))) {
++            p.layers.push_back((int) l);
++        }
++        p.ngram_size = kv_ints(ctx.get(), key("ple.ngram_size")).at(0);
++        p.n_heads    = kv_ints(ctx.get(), key("ple.heads_per_ngram")).at(0);
++        p.head_dim   = kv_ints(ctx.get(), key("embedding_length_per_layer_input")).at(0);
++        if (p.ngram_size < 2 || p.ngram_size > MAX_NGRAM || p.n_heads == 0 || p.layers.empty()) {
++            throw std::runtime_error("engram graft: unsupported n-gram setup in the donor GGUF");
++        }
++        p.n_cols = (p.ngram_size - 1)*p.n_heads;
++
++        for (int64_t v : kv_ints(ctx.get(), key("ple.layer_multipliers"))) { p.multipliers.push_back((uint64_t) v); }
++        for (int64_t v : kv_ints(ctx.get(), key("ple.head_vocab_sizes")))  { p.primes.push_back((uint64_t) v); }
++        for (int64_t v : kv_ints(ctx.get(), key("ple.head_offsets")))      { p.offsets.push_back((uint64_t) v); }
++        p.token_map = kv_ints(ctx.get(), key("engram.token_map"));
++        const int64_t pad = kv_ints(ctx.get(), key("engram.pad_token_id")).at(0);
++
++        const size_t n_tables = p.layers.size();
++        if (p.multipliers.size() != n_tables*p.ngram_size || p.primes.size() != n_tables*p.n_cols ||
++                p.offsets.size() != p.primes.size() || pad < 0 || (size_t) pad >= p.token_map.size()) {
++            throw std::runtime_error("engram graft: the Engram metadata of the donor GGUF is inconsistent");
++        }
++        p.pad_id = (uint64_t) p.token_map[pad];
++    }
++
++    // donor tokenizer
++    {
++        llama_model_params mparams = llama_model_default_params();
++        mparams.vocab_only = true;
++        p.donor = llama_model_load_from_file(donor_path, mparams);
++        if (!p.donor) {
++            throw std::runtime_error(std::string("engram graft: failed to load the donor vocab from ") + donor_path);
++        }
++        p.donor_vocab = llama_model_get_vocab(p.donor);
++        if (p.donor_vocab->n_tokens() != p.token_map.size()) {
++            throw std::runtime_error("engram graft: donor vocab and Engram token map differ in size");
++        }
++    }
++
++    // recipient token bytes; only plain text tokens carry text
++    {
++        const uint32_t n = recipient.n_tokens();
++        p.pieces.resize(n);
++        p.live.resize(n);
++        for (uint32_t t = 0; t < n; ++t) {
++            p.live[t] = (recipient.token_get_attr(t) & LLAMA_TOKEN_ATTR_NORMAL) != 0;
++            if (p.live[t]) {
++                p.pieces[t] = recipient.token_to_piece(t);
++            }
++        }
++    }
++
++    // table
++    {
++        gguf_ptr ctx = open_gguf(table_path);
++        const int64_t tid = gguf_find_tensor(ctx.get(), TABLE_TENSOR);
++        if (tid < 0) {
++            throw std::runtime_error(std::string("engram graft: no ") + TABLE_TENSOR + " in " + table_path);
++        }
++        const int64_t * ne = gguf_get_tensor_ne(ctx.get(), tid);
++        const uint64_t n_rows = p.offsets.back() + p.primes.back();
++        if ((uint64_t) ne[0] != p.head_dim || (uint64_t) ne[1] != n_rows) {
++            throw std::runtime_error("engram graft: the table does not match the donor's Engram metadata");
++        }
++        p.type     = gguf_get_tensor_type(ctx.get(), tid);
++        p.traits   = ggml_get_type_traits(p.type);
++        p.row_size = ggml_row_size(p.type, p.head_dim);
++        if (p.type != GGML_TYPE_F32 && !p.traits->to_float) {
++            throw std::runtime_error("engram graft: unsupported table type");
++        }
++        const uint64_t base = gguf_get_data_offset(ctx.get()) + gguf_get_tensor_offset(ctx.get(), tid);
++        const int n_threads = std::max(1, (int) env_num("LLAMA_ENGRAM_THREADS", 16));
++        p.reader = std::make_unique<row_reader>(table_path, base, p.row_size, n_threads);
++        p.cache  = std::make_unique<row_cache>((size_t) (env_num("LLAMA_ENGRAM_CACHE_MB", 64)*1024*1024), p.row_size);
++
++        LLAMA_LOG_INFO("%s: table %s: %llu rows x %u (%s, %zu bytes/row), %s, %d read threads\n", __func__, table_path,
++            (unsigned long long) n_rows, p.head_dim, ggml_type_name(p.type), p.row_size,
++            p.reader->is_direct() ? "direct I/O" : "buffered I/O", n_threads);
++    }
++
++    p.scale = (float) env_num("LLAMA_ENGRAM_SCALE", 1.0);
++
++    const char * trace_path = getenv("LLAMA_ENGRAM_TRACE");
++    if (trace_path && *trace_path) {
++        p.trace = fopen(trace_path, "ab");
++    }
++
++    return res;
++}
++
++const std::vector<int> & llama_engram_graft::layers() const { return pimpl->layers; }
++uint32_t llama_engram_graft::n_cols()   const { return pimpl->n_cols; }
++uint32_t llama_engram_graft::head_dim() const { return pimpl->head_dim; }
++float    llama_engram_graft::scale()    const { return pimpl->scale; }
++
++size_t llama_engram_graft::history_bytes() const {
++    // more than the largest window, so a window never reaches the cut
++    return MAX_WINDOW + 8;
++}
++
++const std::string * llama_engram_graft::token_bytes(llama_token token) const {
++    const auto & p = *pimpl;
++    if (token < 0 || (size_t) token >= p.live.size() || !p.live[token]) {
++        return nullptr;
++    }
++    return &p.pieces[token];
++}
++
++void llama_engram_graft::count_dead() {
++    std::lock_guard<std::mutex> lock(pimpl->mutex);
++    pimpl->stats.positions++;
++    pimpl->stats.dead++;
++}
++
++bool llama_engram_graft::lookup(const std::string & text, bool whole, const std::vector<int> & tables, int64_t * rows) {
++    auto & p = *pimpl;
++    std::lock_guard<std::mutex> lock(p.mutex);
++    const int64_t t_start = time_us();
++
++    p.stats.positions++;
++    if (text.empty() || incomplete_utf8_tail(text)) {
++        p.stats.partial_utf8++;
++        return false;
++    }
++
++    // re-tokenize a trailing window; grow it until the last tokens stop changing
++    const size_t n = text.size();
++    llama_token tail[MAX_NGRAM];
++    llama_token prev[MAX_NGRAM];
++    size_t n_tail = 0;
++    size_t n_prev = 0;
++    bool   have_prev = false;
++    size_t window = FIRST_WINDOW;
++    while (true) {
++        size_t start = n > window ? n - window : 0;
++        while (start > 0 && ((uint8_t) text[start] & 0xC0) == 0x80) {
++            start--;
++        }
++        p.window.clear();
++        append_valid_utf8(p.window, text.data() + start, n - start);
++        const std::vector<llama_token> ids = p.donor_vocab->tokenize(p.window, false, false);
++        p.stats.encodes++;
++
++        n_tail = std::min<size_t>(p.ngram_size, ids.size());
++        std::copy(ids.end() - n_tail, ids.end(), tail);
++
++        if (start == 0 && whole) {
++            break; // all the text since the last break was tokenized: exact
++        }
++        // settled: a window twice as long gives the same last tokens, and they do not touch the
++        // first token of the window, whose left edge is arbitrary
++        if (have_prev && n_prev == n_tail && std::equal(tail, tail + n_tail, prev) && ids.size() > p.ngram_size) {
++            break;
++        }
++        if (start == 0 || window >= MAX_WINDOW) {
++            p.stats.capped++;
++            break;
++        }
++        std::copy(tail, tail + n_tail, prev);
++        n_prev    = n_tail;
++        have_prev = true;
++        window   *= 2;
++    }
++    if (n_tail == 0) {
++        p.stats.partial_utf8++;
++        return false;
++    }
++
++    // hash: look-back runs from the newest token; slots before the start of the text take the pad id
++    for (size_t ti = 0; ti < tables.size(); ++ti) {
++        const int table = tables[ti];
++        const uint64_t * mult  = p.multipliers.data() + (size_t) table*p.ngram_size;
++        const uint64_t * prime = p.primes.data()      + (size_t) table*p.n_cols;
++        const uint64_t * off   = p.offsets.data()     + (size_t) table*p.n_cols;
++        int64_t * out = rows + ti*p.n_cols;
++        uint64_t rolling = 0;
++        for (uint32_t shift = 0; shift < p.ngram_size; ++shift) {
++            const uint64_t token = shift < n_tail ? (uint64_t) p.token_map[tail[n_tail - 1 - shift]] : p.pad_id;
++            const uint64_t product = token*mult[shift];
++            rolling = shift == 0 ? product : rolling ^ product;
++            if (shift >= 1) {
++                const uint32_t col = (shift - 1)*p.n_heads;
++                for (uint32_t h = 0; h < p.n_heads; ++h) {
++                    out[col + h] = (int64_t) (rolling % prime[col + h] + off[col + h]);
++                }
++            }
++        }
++    }
++
++    p.stats.t_bridge_us += time_us() - t_start;
++    return true;
++}
++
++void llama_engram_graft::fetch(const int64_t * rows, size_t n, float * dst) {
++    auto & p = *pimpl;
++    std::lock_guard<std::mutex> lock(p.mutex);
++    const int64_t t_start = time_us();
++
++    p.miss_rows.clear();
++    p.miss_at.clear();
++    std::unordered_map<int64_t, size_t> first; // a row asked twice is read once
++    for (size_t i = 0; i < n; ++i) {
++        if (const uint8_t * raw = p.cache->find(rows[i])) {
++            p.dequantize(raw, dst + i*p.head_dim);
++            continue;
++        }
++        auto it = first.find(rows[i]);
++        if (it == first.end()) {
++            first.emplace(rows[i], p.miss_rows.size());
++            p.miss_at.push_back(p.miss_rows.size());
++            p.miss_rows.push_back(rows[i]);
++        } else {
++            p.miss_at.push_back(it->second);
++        }
++        // remember where the result goes
++        p.miss_at.back() |= (size_t) i << 32;
++    }
++
++    if (!p.miss_rows.empty()) {
++        p.miss_raw.resize(p.miss_rows.size()*p.row_size);
++        p.reader->read(p.miss_rows.data(), p.miss_rows.size(), p.miss_raw.data());
++        for (const size_t packed : p.miss_at) {
++            const size_t i = packed >> 32;
++            const size_t m = packed & 0xFFFFFFFFu;
++            p.dequantize(p.miss_raw.data() + m*p.row_size, dst + i*p.head_dim);
++        }
++        for (size_t m = 0; m < p.miss_rows.size(); ++m) {
++            p.cache->insert(p.miss_rows[m], p.miss_raw.data() + m*p.row_size);
++        }
++    }
++
++    p.stats.rows      += n;
++    p.stats.rows_read += p.miss_rows.size();
++    p.stats.t_read_us += time_us() - t_start;
++}
++
++void llama_engram_graft::trace(int32_t seq_id, int32_t pos, const int64_t * rows, size_t n) {
++    auto & p = *pimpl;
++    if (!p.trace) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(p.mutex);
++    const int32_t head[3] = { seq_id, pos, (int32_t) n };
++    fwrite(head, sizeof(int32_t), 3, p.trace);
++    if (n > 0) {
++        fwrite(rows, sizeof(int64_t), n, p.trace);
++    }
++    fflush(p.trace);
++}
++
++llama_engram_graft_stats llama_engram_graft::stats() const {
++    std::lock_guard<std::mutex> lock(pimpl->mutex);
++    return pimpl->stats;
++}
++
++size_t llama_engram_graft::cache_bytes() const {
++    std::lock_guard<std::mutex> lock(pimpl->mutex);
++    return pimpl->cache->bytes();
++}
++
++void llama_engram_graft::print_stats() const {
++    const llama_engram_graft_stats s = stats();
++    const uint64_t lookups = s.positions - s.dead - s.partial_utf8;
++    LLAMA_LOG_INFO("engram graft: %llu positions, %llu look-ups (%llu dead, %llu partial utf-8, %llu capped), %.2f encodes and %.1f us per look-up\n",
++        (unsigned long long) s.positions, (unsigned long long) lookups, (unsigned long long) s.dead,
++        (unsigned long long) s.partial_utf8, (unsigned long long) s.capped,
++        lookups ? (double) s.encodes/lookups : 0.0, lookups ? (double) s.t_bridge_us/lookups : 0.0);
++    LLAMA_LOG_INFO("engram graft: %llu rows, %llu read from the file (%.1f%% from the cache), %.1f us per look-up, row cache %.1f MiB\n",
++        (unsigned long long) s.rows, (unsigned long long) s.rows_read,
++        s.rows ? 100.0*(s.rows - s.rows_read)/s.rows : 0.0, lookups ? (double) s.t_read_us/lookups : 0.0,
++        cache_bytes()/1024.0/1024.0);
++}
+diff --git a/src/llama-engram-graft.h b/src/llama-engram-graft.h
+new file mode 100644
+index 0000000..8490fc5
+--- /dev/null
++++ b/src/llama-engram-graft.h
+@@ -0,0 +1,84 @@
++#pragma once
++
++#include "llama.h"
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++struct llama_vocab;
++
++// Engram graft
++//
++// Feeds the n-gram memory table of a donor model (the DeepSeek-V4.1 Engram table) to a model with
++// a different tokenizer. For a position, the text generated so far is re-tokenized with the donor
++// tokenizer, the last donor tokens are hashed like the donor does, and the rows are read from the
++// table file. The rows are then consumed by adapter weights in the recipient graph.
++//
++// The table is never mapped or loaded: rows are read on demand with O_DIRECT, so the page cache
++// stays out of it, and a small bounded cache keeps the most used rows.
++//
++// env:
++//   LLAMA_ENGRAM_TABLE      GGUF with per_layer_token_embd.weight (enables the graft)
++//   LLAMA_ENGRAM_DONOR      donor GGUF with the vocab and the Engram hash metadata (vocab only is enough)
++//   LLAMA_ENGRAM_CACHE_MB   row cache size, default 64
++//   LLAMA_ENGRAM_THREADS    read threads, default 16
++//   LLAMA_ENGRAM_SCALE      multiplies the adapter output, default 1 (0 leaves the model unchanged)
++//   LLAMA_ENGRAM_TRACE      append every look-up to this file (debug)
++
++struct llama_engram_graft_stats {
++    uint64_t positions    = 0; // look-ups asked for
++    uint64_t dead         = 0; // control / embedding token, nothing to look up
++    uint64_t partial_utf8 = 0; // text ends inside a character
++    uint64_t encodes      = 0; // donor tokenizer calls
++    uint64_t capped       = 0; // window hit its limit before the tail settled
++    uint64_t rows         = 0; // rows asked for
++    uint64_t rows_read    = 0; // rows read from the file
++    uint64_t t_bridge_us  = 0;
++    uint64_t t_read_us    = 0;
++};
++
++class llama_engram_graft {
++public:
++    ~llama_engram_graft();
++
++    // nullptr when LLAMA_ENGRAM_TABLE is not set; throws when the setup is broken
++    static std::unique_ptr<llama_engram_graft> init_from_env(const llama_vocab & recipient);
++
++    const std::vector<int> & layers() const; // donor layer id of every table
++    uint32_t n_cols()   const;               // rows per position and table
++    uint32_t head_dim() const;               // values per row
++    uint32_t n_feat()   const { return n_cols()*head_dim(); }
++    float    scale()    const;
++
++    // a look-up needs the text since the last break, or at least this many bytes of it
++    size_t history_bytes() const;
++
++    // bytes of a recipient token; nullptr for a token that breaks the text (control, embedding)
++    const std::string * token_bytes(llama_token token) const;
++
++    // text:  the bytes up to and including the position, since the last break or the last history_bytes()
++    // whole: text reaches back to the last break
++    // rows:  [tables.size() * n_cols()] row ids, for the given table indices
++    // returns false when the position gets no look-up
++    bool lookup(const std::string & text, bool whole, const std::vector<int> & tables, int64_t * rows);
++
++    // one position without a look-up
++    void count_dead();
++
++    // dst: [n * head_dim()] dequantized rows
++    void fetch(const int64_t * rows, size_t n, float * dst);
++
++    void trace(int32_t seq_id, int32_t pos, const int64_t * rows, size_t n);
++
++    llama_engram_graft_stats stats() const;
++    size_t cache_bytes() const;
++    void   print_stats() const;
++
++private:
++    llama_engram_graft();
++
++    struct impl;
++    std::unique_ptr<impl> pimpl;
++};
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index fcaef3f..7750603 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -404,6 +404,10 @@ struct llama_hparams {
+     uint32_t ple_heads_per_ngram = 0;
+     uint32_t ple_conv_kernel     = 0;
+     uint32_t ple_n_heads         = 0;   // (ngram_size - 1) * heads_per_ngram
++
++    // the model reads a donor's Engram table through adapter weights, see llama-engram-graft.h
++    // the KV cells then have to keep the token ids
++    bool engram_graft = false;
+     uint32_t ple_head_dim        = 0;
+     uint32_t ple_eos_token_id    = 0;
+     // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index ecd14c6..d702b03 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1321,7 +1321,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+ 
+             cells.pos_set(idx, ubatch.pos[i]);
+ 
+-            if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0) {
++            if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0 || hparams.engram_graft) {
+                 llama_kv_cell_ext ext;
+ 
+                 if (ubatch.is_pos_2d()) {
+@@ -2274,7 +2274,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
+ 
+ bool llama_kv_cache::has_cell_ext() const {
+     // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
+-    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
++    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0 || hparams.engram_graft;
+ }
+ 
+ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+@@ -2350,6 +2350,23 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
+     }
+ }
+ 
++bool llama_kv_cache::for_each_token_le(llama_seq_id seq_id, llama_pos pos, const std::function<bool(llama_token)> & fn) const {
++    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
++
++    const auto & cells = v_cells[seq_to_stream[seq_id]];
++    const auto & sp    = cells.seq_pos_get(seq_id);
++
++    auto it = sp.upper_bound({ pos, std::numeric_limits<uint32_t>::max() });
++    while (it != sp.begin()) {
++        --it;
++        if (!fn(cells.ext_get(it->second).tok)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ void llama_kv_cache::get_cells_in_pos_range(
+         llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const {
+     res.clear();
+@@ -3434,3 +3451,7 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     kv->get_prev_tokens(ubatch, n, res);
+ }
++
++bool llama_kv_cache_context::for_each_token_le(llama_seq_id seq_id, llama_pos pos, const std::function<bool(llama_token)> & fn) const {
++    return kv->for_each_token_le(seq_id, pos, fn);
++}
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 07cd83e..75e7162 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -284,6 +284,12 @@ public:
+     // note: used by n-gram input embeddings
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
++    // the tokens of sequence seq_id at positions <= pos, newest first, until fn returns false
++    // a cell made from an embedding gives LLAMA_TOKEN_NULL
++    // returns true when the start of the sequence was reached
++    // note: used by the Engram graft, which needs the text before a position
++    bool for_each_token_le(llama_seq_id seq_id, llama_pos pos, const std::function<bool(llama_token)> & fn) const;
++
+     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
+     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
+ 
+@@ -496,6 +502,9 @@ public:
+     // see llama_kv_cache::get_prev_tokens()
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
++    // see llama_kv_cache::for_each_token_le()
++    bool for_each_token_le(llama_seq_id seq_id, llama_pos pos, const std::function<bool(llama_token)> & fn) const;
++
+ private:
+     llama_memory_status status;
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index c65c221..7c1c180 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -9,6 +9,7 @@
+ #include <map>
+ 
+ class llama_memory_hybrid_idx_context;
++class llama_engram_graft;
+ 
+ // ref: https://github.com/ggml-org/llama.cpp/pull/28068
+ static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
+@@ -1248,7 +1249,8 @@ struct llama_model_muse_spark : public llama_model_base {
+ };
+ 
+ struct llama_model_muse_glimmer : public llama_model_base {
+-    llama_model_muse_glimmer(const struct llama_model_params & params) : llama_model_base(params) {}
++    llama_model_muse_glimmer(const struct llama_model_params & params);
++    ~llama_model_muse_glimmer();
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+ 
+@@ -1256,6 +1258,21 @@ struct llama_model_muse_glimmer : public llama_model_base {
+         graph(const llm_graph_params & params);
+     };
+ 
++    // Engram graft: adapter weights that read a donor's Engram table into the input of the LM head
++    // see llama-engram-graft.h
++    struct engram_adapter {
++        int table = -1;  // index of the donor table
++        int layer = -1;  // its donor layer
++        ggml_tensor * value   = nullptr; // [n_feat, n_donor]  donor value projection of the rows
++        ggml_tensor * readout = nullptr; // [n_donor, n_embd]  into the recipient's LM head input
++        ggml_tensor * readout_b = nullptr; // [n_embd], optional
++        ggml_tensor * gate_h  = nullptr; // [n_embd, n_rank]
++        ggml_tensor * gate_e  = nullptr; // [n_feat, n_rank]
++        ggml_tensor * gate_b  = nullptr; // [1]
++    };
++    std::unique_ptr<llama_engram_graft> engram_graft;
++    std::vector<engram_adapter>         engram_adapters;
++
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 88311ad..8d9e4a6 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -1,5 +1,11 @@
+ #include "models.h"
+ 
++#include "llama-engram-graft.h"
++#include "llama-kv-cache-iswa.h"
++
++llama_model_muse_glimmer::llama_model_muse_glimmer(const struct llama_model_params & params) : llama_model_base(params) {}
++llama_model_muse_glimmer::~llama_model_muse_glimmer() = default;
++
+ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+@@ -19,7 +25,7 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
+     }
+ }
+ 
+-void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
++void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & loader) {
+     LLAMA_LOAD_LOCALS;
+ 
+     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+@@ -53,6 +59,166 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+     }
++
++    // Engram graft (optional): the table is named by the environment, the adapter weights come
++    // from an extra shard (--shard), one set per donor table
++    engram_graft = llama_engram_graft::init_from_env(vocab);
++    if (engram_graft) {
++        const auto &  donor_layers = engram_graft->layers();
++        const int64_t n_feat       = engram_graft->n_feat();
++
++        for (size_t t = 0; t < donor_layers.size(); ++t) {
++            const int bid = donor_layers[t];
++
++            const ggml_tensor * meta_value = loader.get_tensor_meta(tn(LLM_TENSOR_ENGRAM_GRAFT_VALUE,  "weight", bid).str().c_str());
++            const ggml_tensor * meta_gate  = loader.get_tensor_meta(tn(LLM_TENSOR_ENGRAM_GRAFT_GATE_H, "weight", bid).str().c_str());
++            if (!meta_value || !meta_gate) {
++                continue;
++            }
++            const int64_t n_donor = meta_value->ne[1];
++            const int64_t n_rank  = meta_gate->ne[1];
++
++            engram_adapter a;
++            a.table   = (int) t;
++            a.layer   = bid;
++            a.value   = create_tensor(tn(LLM_TENSOR_ENGRAM_GRAFT_VALUE,   "weight", bid), {n_feat,  n_donor}, 0);
++            a.readout = create_tensor(tn(LLM_TENSOR_ENGRAM_GRAFT_READOUT, "weight", bid), {n_donor, n_embd},  0);
++            a.readout_b = create_tensor(tn(LLM_TENSOR_ENGRAM_GRAFT_READOUT, "bias",  bid), {n_embd},           TENSOR_NOT_REQUIRED);
++            a.gate_h  = create_tensor(tn(LLM_TENSOR_ENGRAM_GRAFT_GATE_H,  "weight", bid), {n_embd,  n_rank},  0);
++            a.gate_e  = create_tensor(tn(LLM_TENSOR_ENGRAM_GRAFT_GATE_E,  "weight", bid), {n_feat,  n_rank},  0);
++            a.gate_b  = create_tensor(tn(LLM_TENSOR_ENGRAM_GRAFT_GATE_B,  "weight", bid), {1},                0);
++            engram_adapters.push_back(a);
++
++            LLAMA_LOG_INFO("%s: Engram graft: adapter for the donor layer %d table, rank %d\n", __func__, bid, (int) n_rank);
++        }
++
++        if (engram_adapters.empty()) {
++            LLAMA_LOG_WARN("%s: Engram graft: no adapter weights found (give them with --shard), the table stays unused\n", __func__);
++            engram_graft.reset();
++        } else {
++            hparams.engram_graft = true;
++        }
++    }
++}
++
++// Engram graft inputs: the rows of the output positions, read from the table file
++class llm_graph_input_engram_graft : public llm_graph_input_i {
++public:
++    llm_graph_input_engram_graft(const llama_model_muse_glimmer & model, const llama_memory_context_i * mctx) : model(model), mctx(mctx) {}
++
++    void set_input(const llama_ubatch * ubatch) override;
++
++    bool can_reuse(const llm_graph_params & params) override {
++        mctx = params.mctx;
++        return keep->ne[1] == (int64_t) params.n_outputs;
++    }
++
++    std::vector<ggml_tensor *> rows; // F32 [n_feat, n_outputs], one per adapter
++    ggml_tensor * keep = nullptr;    // F32 [1, n_outputs], 0 where the position has no look-up
++
++    const llama_model_muse_glimmer & model;
++    const llama_memory_context_i * mctx;
++};
++
++void llm_graph_input_engram_graft::set_input(const llama_ubatch * ubatch) {
++    if (!keep || !keep->buffer) {
++        return;
++    }
++
++    auto & graft = *model.engram_graft;
++    // the base cache holds every token of the sequence, the SWA one drops the old ones
++    const auto * kv = static_cast<const llama_kv_cache_iswa_context *>(mctx)->get_base();
++
++    const int64_t  n_tokens   = ubatch->n_tokens;
++    const int64_t  n_out      = keep->ne[1];
++    const size_t   n_adapters = model.engram_adapters.size();
++    const uint32_t n_cols     = graft.n_cols();
++    const uint32_t head_dim   = graft.head_dim();
++    const size_t   n_ids      = n_adapters*n_cols; // per position
++    const size_t   limit      = graft.history_bytes();
++
++    std::vector<int> tables;
++    for (const auto & a : model.engram_adapters) {
++        tables.push_back(a.table);
++    }
++
++    std::vector<float>   keep_data(n_out, 0.0f);
++    std::vector<int64_t> ids;      // rows of the positions with a look-up
++    std::vector<int64_t> live;     // their output index
++    std::vector<int64_t> cur_ids(n_ids);
++    std::vector<const std::string *> pieces;
++    std::string text;
++
++    int64_t n_seen = 0;
++    for (int64_t i = 0; i < n_tokens && n_seen < n_out; ++i) {
++        if (n_out != n_tokens && !ubatch->output[i]) {
++            continue;
++        }
++        const int64_t o = n_seen++;
++
++        const llama_seq_id seq_id = ubatch->seq_id[i][0];
++        const llama_pos    pos    = ubatch->pos[i];
++        const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
++
++        bool found = false;
++        if (!is_embd && graft.token_bytes(ubatch->token[i])) {
++            // the text before the position, back to the last token that is not text
++            pieces.clear();
++            size_t bytes = 0;
++            bool at_break = false;
++            bool mismatch = false;
++            const bool at_start = kv->for_each_token_le(seq_id, pos, [&](llama_token token) {
++                if (pieces.empty() && token != ubatch->token[i]) {
++                    mismatch = true; // the cache does not hold this position
++                    return false;
++                }
++                const std::string * piece = graft.token_bytes(token);
++                if (!piece) {
++                    at_break = true;
++                    return false;
++                }
++                pieces.push_back(piece);
++                bytes += piece->size();
++                return bytes < limit;
++            });
++            if (!mismatch && !pieces.empty()) {
++                text.clear();
++                for (auto it = pieces.rbegin(); it != pieces.rend(); ++it) {
++                    text += **it;
++                }
++                found = graft.lookup(text, at_start || at_break, tables, cur_ids.data());
++            } else {
++                graft.count_dead();
++            }
++        } else {
++            graft.count_dead();
++        }
++
++        if (found) {
++            keep_data[o] = 1.0f;
++            live.push_back(o);
++            ids.insert(ids.end(), cur_ids.begin(), cur_ids.end());
++        }
++        graft.trace(seq_id, pos, cur_ids.data(), found ? n_ids : 0);
++    }
++
++    // one batched read for the whole ubatch
++    std::vector<float> values(ids.size()*head_dim);
++    graft.fetch(ids.data(), ids.size(), values.data());
++
++    const size_t n_feat = (size_t) n_cols*head_dim;
++    std::vector<float> data((size_t) n_out*n_feat);
++    for (size_t a = 0; a < n_adapters; ++a) {
++        if (!rows[a]->buffer) {
++            continue;
++        }
++        std::fill(data.begin(), data.end(), 0.0f);
++        for (size_t k = 0; k < live.size(); ++k) {
++            memcpy(data.data() + live[k]*n_feat, values.data() + (k*n_adapters + a)*n_feat, n_feat*sizeof(float));
++        }
++        ggml_backend_tensor_set(rows[a], data.data(), 0, data.size()*sizeof(float));
++    }
++    ggml_backend_tensor_set(keep, keep_data.data(), 0, keep_data.size()*sizeof(float));
+ }
+ 
+ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+@@ -169,6 +335,61 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
++    // Engram graft: add what the donor's n-gram memory holds for the text that ends here.
++    // only the output positions need it, so a prompt costs one look-up, not one per token
++    //   v     = readout @ rms_norm(value @ rows) + readout_b
++    //   gate  = sigmoid(sum((gate_h @ rms_norm(x)) * (gate_e @ rms_norm(rows))) + gate_b)
++    //   x    += gate * v
++    const auto & model_mg = static_cast<const llama_model_muse_glimmer &>(model);
++    if (model_mg.engram_graft && ubatch.token && n_outputs > 0) {
++        const float   eps    = 1e-6f;
++        const int64_t n_feat = model_mg.engram_graft->n_feat();
++
++        auto inp = std::make_unique<llm_graph_input_engram_graft>(model_mg, mctx);
++
++        inp->keep = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_outputs);
++        ggml_set_input(inp->keep);
++        ggml_set_name(inp->keep, "engram_graft_keep");
++
++        ggml_tensor * x_n = ggml_rms_norm(ctx0, cur, eps);
++        ggml_tensor * sum = nullptr;
++
++        for (const auto & a : model_mg.engram_adapters) {
++            ggml_tensor * rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_feat, n_outputs);
++            ggml_set_input(rows);
++            ggml_set_name(rows, ("engram_graft_rows-" + std::to_string(a.layer)).c_str());
++            inp->rows.push_back(rows);
++
++            ggml_tensor * v = ggml_mul_mat(ctx0, a.value, rows);
++            v = ggml_rms_norm(ctx0, v, eps);
++            v = ggml_mul_mat(ctx0, a.readout, v);
++            if (a.readout_b) {
++                v = ggml_add(ctx0, v, a.readout_b);
++            }
++            cb(v, "engram_graft_value", a.layer);
++
++            ggml_tensor * gate = ggml_mul(ctx0,
++                    ggml_mul_mat(ctx0, a.gate_h, x_n),
++                    ggml_mul_mat(ctx0, a.gate_e, ggml_rms_norm(ctx0, rows, eps)));
++            gate = ggml_sum_rows(ctx0, gate);
++            gate = ggml_add(ctx0, gate, a.gate_b);
++            gate = ggml_sigmoid(ctx0, gate);
++            gate = ggml_mul(ctx0, gate, inp->keep);
++            cb(gate, "engram_graft_gate", a.layer);
++
++            v   = ggml_mul(ctx0, v, gate);
++            sum = sum ? ggml_add(ctx0, sum, v) : v;
++        }
++
++        if (model_mg.engram_graft->scale() != 1.0f) {
++            sum = ggml_scale(ctx0, sum, model_mg.engram_graft->scale());
++        }
++        cur = ggml_add(ctx0, cur, sum);
++        cb(cur, "engram_graft_out", -1);
++
++        res->add_input(std::move(inp));
++    }
++
+     // lm_head, followed by output multiplier
+     cur = build_lora_mm(model.output, cur);
+     cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 57d53df..e7135a3 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -28,6 +28,7 @@ else()
+         add_subdirectory(server)
+     endif()
+     add_subdirectory(tokenize)
++    add_subdirectory(engram-dump)
+     add_subdirectory(tts)
+     add_subdirectory(mtmd)
+     if (GGML_RPC)
+diff --git a/tools/engram-dump/CMakeLists.txt b/tools/engram-dump/CMakeLists.txt
+new file mode 100644
+index 0000000..823a08a
+--- /dev/null
++++ b/tools/engram-dump/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(TARGET llama-engram-dump)
++add_executable(${TARGET} engram-dump.cpp)
++target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/tools/engram-dump/engram-dump.cpp b/tools/engram-dump/engram-dump.cpp
+new file mode 100644
+index 0000000..422a563
+--- /dev/null
++++ b/tools/engram-dump/engram-dump.cpp
+@@ -0,0 +1,211 @@
++// Dump hidden states of a token stream, for training the Engram graft adapter offline.
++//
++// The token file (raw little-endian int32) is cut into chunks; each chunk is run as its own
++// sequence behind a BOS token. For every token the tool writes, as float16:
++//   --out-final FILE     the final hidden state after the output norm (the LM head input)
++//   --out-layer L FILE   the residual stream entering layer L (may be given more than once)
++// and, to check an offline re-implementation of the LM head against llama.cpp:
++//   --shard FILE         extra GGUF to load with the model (e.g. the Engram graft adapter)
++//   --single             decode one token at a time (with --out-check only)
++//   --out-check FILE     per token: int32 argmax token, float32 its logit, float32 the logit of
++//                        the token that actually follows (the last token of a chunk gets 0)
++
++#include "llama.h"
++#include "ggml.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <utility>
++#include <vector>
++
++static void usage(const char * prog) {
++    fprintf(stderr,
++            "usage: %s -m MODEL --tokens FILE [--out-final FILE] [--out-layer L FILE]... [--out-check FILE]\n"
++            "       [--shard FILE]... [--single]\n"
++            "          [--chunk N=1024] [--max-tokens N] [-ngl N=999]\n",
++            prog);
++}
++
++static void write_f16(FILE * f, const float * src, size_t n, std::vector<ggml_fp16_t> & tmp) {
++    tmp.resize(n);
++    ggml_fp32_to_fp16_row(src, tmp.data(), (int64_t) n);
++    if (fwrite(tmp.data(), sizeof(ggml_fp16_t), n, f) != n) {
++        fprintf(stderr, "write failed\n");
++        exit(1);
++    }
++}
++
++int main(int argc, char ** argv) {
++    std::string model_path, tokens_path, out_final, out_check;
++    std::vector<std::string> shards;
++    bool single = false;
++    std::vector<std::pair<int, std::string>> out_layers;
++    int chunk = 1024, ngl = 999;
++    long max_tokens = -1;
++
++    for (int i = 1; i < argc; i++) {
++        const std::string a = argv[i];
++        auto next = [&]() -> const char * {
++            if (i + 1 >= argc) { usage(argv[0]); exit(1); }
++            return argv[++i];
++        };
++        if      (a == "-m")           model_path  = next();
++        else if (a == "--tokens")     tokens_path = next();
++        else if (a == "--out-final")  out_final   = next();
++        else if (a == "--out-check")  out_check   = next();
++        else if (a == "--shard")      shards.push_back(next());
++        else if (a == "--single")     single      = true;
++        else if (a == "--out-layer")  { int l = atoi(next()); out_layers.emplace_back(l, next()); }
++        else if (a == "--chunk")      chunk       = atoi(next());
++        else if (a == "--max-tokens") max_tokens  = atol(next());
++        else if (a == "-ngl")         ngl         = atoi(next());
++        else { usage(argv[0]); return 1; }
++    }
++    if (model_path.empty() || tokens_path.empty() || (out_final.empty() && out_layers.empty() && out_check.empty())) {
++        usage(argv[0]);
++        return 1;
++    }
++
++    std::vector<llama_token> tokens;
++    {
++        FILE * f = fopen(tokens_path.c_str(), "rb");
++        if (!f) { perror(tokens_path.c_str()); return 1; }
++        fseek(f, 0, SEEK_END);
++        const long n = ftell(f) / (long) sizeof(int32_t);
++        fseek(f, 0, SEEK_SET);
++        tokens.resize(n);
++        if (fread(tokens.data(), sizeof(int32_t), n, f) != (size_t) n) { fprintf(stderr, "read failed\n"); return 1; }
++        fclose(f);
++    }
++    if (max_tokens >= 0 && (long) tokens.size() > max_tokens) {
++        tokens.resize(max_tokens);
++    }
++
++    llama_backend_init();
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = ngl;
++    llama_model * model;
++    if (shards.empty()) {
++        model = llama_model_load_from_file(model_path.c_str(), mparams);
++    } else {
++        // extra GGUF files, e.g. the Engram graft adapter
++        std::vector<const char *> paths = { model_path.c_str() };
++        for (const auto & shard : shards) {
++            paths.push_back(shard.c_str());
++        }
++        model = llama_model_load_from_splits(paths.data(), paths.size(), mparams);
++    }
++    if (!model) { fprintf(stderr, "failed to load %s\n", model_path.c_str()); return 1; }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_embd = llama_model_n_embd(model);
++    const llama_token bos = llama_vocab_bos(vocab);
++
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx        = chunk + 1;
++    cparams.n_batch      = chunk + 1;
++    cparams.n_ubatch     = chunk + 1;
++    cparams.embeddings   = true;
++    cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
++    llama_context * ctx = llama_init_from_model(model, cparams);
++    if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
++    for (const auto & ol : out_layers) {
++        llama_set_embeddings_layer_inp(ctx, (uint32_t) ol.first, true);
++    }
++
++    FILE * f_final = nullptr;
++    if (!out_final.empty() && !(f_final = fopen(out_final.c_str(), "wb"))) { perror(out_final.c_str()); return 1; }
++    FILE * f_check = nullptr;
++    if (!out_check.empty() && !(f_check = fopen(out_check.c_str(), "wb"))) { perror(out_check.c_str()); return 1; }
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    std::vector<FILE *> f_layers;
++    for (const auto & ol : out_layers) {
++        FILE * f = fopen(ol.second.c_str(), "wb");
++        if (!f) { perror(ol.second.c_str()); return 1; }
++        f_layers.push_back(f);
++    }
++
++    llama_batch batch = llama_batch_init(chunk + 1, 0, 1);
++    std::vector<ggml_fp16_t> tmp;
++    const auto t0 = std::chrono::steady_clock::now();
++    size_t done = 0;
++    for (size_t start = 0; start < tokens.size(); start += chunk) {
++        const int n = (int) std::min<size_t>(chunk, tokens.size() - start);
++        llama_memory_clear(llama_get_memory(ctx), true);
++        if (single) {
++            // one token per decode, like generation; only the check output is supported
++            for (int i = 0; i <= n; i++) {
++                batch.n_tokens     = 1;
++                batch.token[0]     = i == 0 ? bos : tokens[start + i - 1];
++                batch.pos[0]       = i;
++                batch.n_seq_id[0]  = 1;
++                batch.seq_id[0][0] = 0;
++                batch.logits[0]    = 1;
++                if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "decode failed at token %zu\n", start + i); return 1; }
++                if (f_check && i > 0) {
++                    const float * logits = llama_get_logits_ith(ctx, 0);
++                    if (!logits) { fprintf(stderr, "no logits\n"); return 1; }
++                    int32_t best = 0;
++                    for (int v = 1; v < n_vocab; v++) {
++                        if (logits[v] > logits[best]) best = v;
++                    }
++                    const float rec[2] = { logits[best], i < n ? logits[tokens[start + i]] : 0.0f };
++                    fwrite(&best, sizeof(best), 1, f_check);
++                    fwrite(rec, sizeof(float), 2, f_check);
++                }
++            }
++            done += n;
++            continue;
++        }
++        batch.n_tokens = n + 1;
++        for (int i = 0; i <= n; i++) {
++            batch.token[i]     = i == 0 ? bos : tokens[start + i - 1];
++            batch.pos[i]       = i;
++            batch.n_seq_id[i]  = 1;
++            batch.seq_id[i][0] = 0;
++            batch.logits[i]    = 1;
++        }
++        if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "decode failed at token %zu\n", start); return 1; }
++        if (f_final) {
++            const float * e = llama_get_embeddings(ctx);
++            if (!e) { fprintf(stderr, "no embeddings\n"); return 1; }
++            write_f16(f_final, e + n_embd, (size_t) n * n_embd, tmp); // skip the BOS row
++        }
++        for (size_t k = 0; k < out_layers.size(); k++) {
++            const float * e = llama_get_embeddings_layer_inp(ctx, (uint32_t) out_layers[k].first);
++            if (!e) { fprintf(stderr, "no layer input for layer %d\n", out_layers[k].first); return 1; }
++            write_f16(f_layers[k], e + n_embd, (size_t) n * n_embd, tmp);
++        }
++        if (f_check) {
++            for (int i = 1; i <= n; i++) {
++                const float * logits = llama_get_logits_ith(ctx, i);
++                if (!logits) { fprintf(stderr, "no logits\n"); return 1; }
++                int32_t best = 0;
++                for (int v = 1; v < n_vocab; v++) {
++                    if (logits[v] > logits[best]) best = v;
++                }
++                const float rec[2] = { logits[best], i < n ? logits[tokens[start + i]] : 0.0f };
++                fwrite(&best, sizeof(best), 1, f_check);
++                fwrite(rec, sizeof(float), 2, f_check);
++            }
++        }
++        done += n;
++        if ((start / chunk) % 20 == 0) {
++            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++            fprintf(stderr, "%zu / %zu tokens, %.0f tok/s\n", done, tokens.size(), done / s);
++        }
++    }
++    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    fprintf(stderr, "done: %zu tokens in %.1f s (%.0f tok/s), n_embd %d\n", done, s, done / s, n_embd);
++
++    if (f_final) fclose(f_final);
++    if (f_check) fclose(f_check);
++    for (FILE * f : f_layers) fclose(f);
++    llama_batch_free(batch);
++    llama_free(ctx);
++    llama_model_free(model);
++    llama_backend_free();
++    return 0;
++}
+-- 
+2.43.0
+
