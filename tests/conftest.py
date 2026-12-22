@@ -31,3 +31,12 @@ def engram_file():
 @pytest.fixture(scope="session")
 def donor_tokenizer_json():
     return _need(DONOR_TOKENIZER)
+
+DONOR_VOCAB_GGUF = os.path.join(MODELS, "DeepSeek-V4.1-Flash-1214-GGUF/vocab-only/DeepSeek-V4.1-Flash-1214-vocab.gguf")
+
+
+@pytest.fixture(scope="session")
+def donor_tokenizer(donor_tokenizer_json):
+    from engram_glimmer.bridge import DonorTokenizer
+
+    return DonorTokenizer(donor_tokenizer_json, _need(DONOR_VOCAB_GGUF))
