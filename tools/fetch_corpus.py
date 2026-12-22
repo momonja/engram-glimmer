@@ -21,6 +21,14 @@ TITLES = {
 }
 
 
+# held-out articles: never used for training
+EVAL_TITLES = {
+    "ja": ["大阪市", "徳川家康", "宮沢賢治", "鎌倉時代", "ノーベル賞", "コンピュータ", "桜", "阪神・淡路大震災", "歌舞伎", "火山"],
+    "en": ["Kyoto", "Isaac Newton", "Renaissance", "Evolution", "Moon", "Ludwig van Beethoven", "Volcano", "Byzantine Empire",
+           "Machine learning", "Nile"],
+}
+
+
 def fetch(lang: str, title: str) -> str:
     query = urllib.parse.urlencode({"action": "query", "prop": "extracts", "explaintext": 1, "format": "json",
                                     "redirects": 1, "titles": title})
@@ -42,12 +50,17 @@ def main() -> None:
     ap.add_argument("out_dir")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    for lang, titles in TITLES.items():
+    jobs = [(f"wiki_{lang}.txt", lang, titles) for lang, titles in TITLES.items()]
+    jobs += [(f"eval_wiki_{lang}.txt", lang, titles) for lang, titles in EVAL_TITLES.items()]
+    for name, lang, titles in jobs:
+        path = os.path.join(args.out_dir, name)
+        if os.path.exists(path):
+            print("have", path)
+            continue
         texts = []
         for title in titles:
             texts.append(fetch(lang, title))
             time.sleep(1.5)
-        path = os.path.join(args.out_dir, f"wiki_{lang}.txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n\n".join(t for t in texts if t))
         print(path, sum(map(len, texts)), "chars from", sum(1 for t in texts if t), "articles")
