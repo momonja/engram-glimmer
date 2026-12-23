@@ -40,6 +40,30 @@ NemoSand の作者が公開した結果（X のポスト、2026-12-21）と同�
 | 無改造比の p | 0.0074 | 1.00 |
 | Shuffled 比の p | 0.0923 | 0.58 |
 
+## 元モデルでの追試（2026-12-23）
+
+本体を Meta 公式の重みそのままの Muse Glimmer 1.5 30B（unsloth の Q8_0）に替え、アダプタも元モデルで学習し直して（アダプタ O）、同じ 128 問で無改造と移植を比べた。
+
+**結論は同じで、移植の効果は検出できなかった。** 無改造 56.25%（72/128）、移植 53.91%（69/128）。
+
+| | 元モデル 無改造 | 元モデル 移植 | （参考）改変版 無改造 |
+|---|---:|---:|---:|
+| HLE-Gold | 34.38% (11/32) | 40.62% (13/32) | 15.62% (5/32) |
+| GPQA-Diamond | 81.25% (26/32) | 68.75% (22/32) | 71.88% (23/32) |
+| MMLU-ProX-JA | 84.38% (27/32) | 84.38% (27/32) | 78.12% (25/32) |
+| AA-Omniscience | 25.00% (8/32) | 21.88% (7/32) | 18.75% (6/32) |
+| **総合** | **56.25% (72/128)** | **53.91% (69/128)** | 46.09% (59/128) |
+| 平均生成トークン数 | 1881 | 1891 | 2065 |
+| 思考の強制終了 | 85 | 86 | 98 |
+| 迷いを示す語句（思考 1,000 トークンあたり） | 8.83 | 8.82 | 8.95 |
+| 1 正答あたりの所要時間 | 40.7 秒 | 39.6 秒 | 52.2 秒 |
+
+- 移植と無改造の比較: 正解に変わった問題 7、誤答に変わった問題 10、p=0.63。データセット別の増減（HLE +2、GPQA −4）も、改変版で見た実行間のばらつき（同じ構成で HLE が 5 → 9）と同じ大きさ。
+- **本体の違いのほうが大きい。** 元モデルの無改造は改変版の無改造より 13 問多く正解した（正解に変わった 16、誤答に変わった 3、p=0.004。改変版の 2 回目と比べても 17 / 6、p=0.035）。
+- AA-Omniscience では、元モデルは 32 問中 18 問で「I don't know」と答えた。改変版はほぼ全問で何かを答え、26 問を間違えていた。
+- 元モデルと改変版の重みの違いは 731 テンソル中 13 個（層 18〜31 の `attn_output` 11 個と `ffn_down` 2 個）。
+- 条件は上と同じ（32 並列、思考上限 2,048、温度 0）。判定モデルは元モデル。自由記述 116 件のうち判定を差し替えたのは 2 件（同じ問題の判定不能 → 誤答）。
+
 ## 読み方
 
 - Phase 2 で測った効果は、Wikipedia の本文で 1 トークンあたり −0.022 nats（ppl 8.14 → 7.96）、最尤トークンが入れ替わる位置は 3〜5%。この大きさでは、2,000 トークン考えてから答える問題の正誤は動かない、というのが今回の結果。
@@ -50,7 +74,7 @@ NemoSand の作者が公開した結果（X のポスト、2026-12-21）と同�
 
 | 項目 | 内容 |
 |---|---|
-| 本体 | Muse Glimmer 1.5 30B（CHiPS-Abliterated、Q8_0） |
+| 本体 | Muse Glimmer 1.5 30B（CHiPS-Abliterated、Q8_0）。追試では元モデル（unsloth の Q8_0） |
 | 移植 | アダプタ D（`out/adapter_D.gguf`）、Engram 表は IQ4_NL を SSD から読む |
 | 実行系 | llama.cpp ブランチ `engram-glimmer` の `llama-server`、DGX Spark 1 台 |
 | 思考上限 | `--reasoning-budget 2048`（到達すると思考を打ち切って回答に移る） |
@@ -97,6 +121,8 @@ NemoSand のコード・評価スクリプト・実験データは使ってい�
 ```bash
 .venv/bin/python tools/bench/prepare.py          # data/bench/raw/ のデータから 128 問を抽出
 tools/bench/run_all.sh base graft prefill shuffled base2
+# 元モデルでの追試
+RESULTS=data/bench/results_orig GLIMMER_GGUF=<元モデルの GGUF> ADAPTER_GGUF=out/adapter_O.gguf tools/bench/run_all.sh base graft
 .venv/bin/python tools/bench/review.py data/bench/results/*.graded.jsonl   # 判定の見直し用（構成名は出ない）
 .venv/bin/python tools/bench/report.py --configs base graft prefill shuffled base2
 ```

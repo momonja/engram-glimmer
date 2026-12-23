@@ -2,11 +2,12 @@
 # The whole benchmark: every configuration against the same questions with the same server settings,
 # then the open questions are judged by the unmodified model.
 #   tools/bench/run_all.sh [configuration ...]      (default: base graft prefill shuffled)
+# Environment: RESULTS (output directory, data/bench/results) and what tools/bench/server.sh reads.
 set -uo pipefail
 configs=("$@")
 [ ${#configs[@]} -eq 0 ] && configs=(base graft prefill shuffled)
 py=${PYTHON:-.venv/bin/python}
-out=data/bench/results
+out=${RESULTS:-data/bench/results}
 logs=data/bench/logs
 mkdir -p "$out" "$logs"
 

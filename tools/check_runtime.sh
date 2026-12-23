@@ -8,6 +8,7 @@
 #   RECIPIENT   Muse Glimmer GGUF
 #   DONOR       donor vocab GGUF (tools/make_vocab_only_gguf.py)
 #   TABLE       Engram table GGUF
+#   DATA_DIR    optional: data directory with tokens/, hidden/ and engram/ (default: data)
 set -euo pipefail
 
 ADAPTER_PT=$1
@@ -21,7 +22,8 @@ PY=$HERE/.venv/bin/python
 DUMP=$LLAMA_CPP/build/bin/llama-engram-dump
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-TOKENS=$HERE/data/tokens/$NAME.i32
+DATA_DIR=${DATA_DIR:-data}
+TOKENS=$HERE/$DATA_DIR/tokens/$NAME.i32
 
 run() { # label, then extra arguments; prints the tool's own timing line
     local label=$1; shift
@@ -54,10 +56,10 @@ cmp -s "$TMP/batch.trace" "$TMP/single.trace" && echo "row ids: identical betwee
     echo "row ids: DIFFER between whole-chunk and one-token decoding"
 cd "$HERE"
 echo "-- unmodified model against the reference"
-"$PY" tools/check_runtime.py --name "$NAME" --check "$TMP/base.check" --recipient "$RECIPIENT"
+"$PY" tools/check_runtime.py --data-dir "$DATA_DIR" --name "$NAME" --check "$TMP/base.check" --recipient "$RECIPIENT"
 echo "-- graft (whole chunks) against the reference"
-"$PY" tools/check_runtime.py --name "$NAME" --trace "$TMP/batch.trace" --check "$TMP/batch.check" \
+"$PY" tools/check_runtime.py --data-dir "$DATA_DIR" --name "$NAME" --trace "$TMP/batch.trace" --check "$TMP/batch.check" \
     --adapter "$ADAPTER_PT" --recipient "$RECIPIENT"
 echo "-- graft (one token per decode) against the reference"
-"$PY" tools/check_runtime.py --name "$NAME" --trace "$TMP/single.trace" --check "$TMP/single.check" \
+"$PY" tools/check_runtime.py --data-dir "$DATA_DIR" --name "$NAME" --trace "$TMP/single.trace" --check "$TMP/single.check" \
     --adapter "$ADAPTER_PT" --recipient "$RECIPIENT"

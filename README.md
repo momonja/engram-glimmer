@@ -14,8 +14,8 @@ This project lets a different model, with a different tokenizer and a different 
 
 It works end to end, and the measured effect is small:
 
-- **Token level:** the loss on unseen Wikipedia text drops from 2.096 to 2.074 nats per token (perplexity 8.14 → 7.96). Rows from a shuffled table give no gain, so the gain comes from the table's content.
-- **Question answering:** no detectable effect on a 128-question benchmark (46.09% → 45.31%, inside the run-to-run noise).
+- **Token level:** the loss on unseen Wikipedia text drops by about 1%: 2.023 → 2.004 nats per token on the original Meta weights, 2.096 → 2.074 on an abliterated variant. Rows from a shuffled table give no gain, so the gain comes from the table's content.
+- **Question answering:** no detectable effect on a 128-question benchmark (56.25% → 53.91% on the original weights, 46.09% → 45.31% on the abliterated variant, both inside the run-to-run noise).
 - **Cost:** generation slows from 8.2 to 7.9 tokens/s. The table stays out of RAM and out of the page cache.
 
 ### How it works
@@ -116,7 +116,19 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 
 ### Results so far
 
+Two recipients were tested, both as Q8_0 GGUF:
+
+- **Original:** Muse Glimmer 1.5 30B with Meta's weights (the GGUF published by unsloth).
+- **Abliterated variant:** CHiPS-Abliterated, on which the project was developed. It differs from the original in 13 of 731 tensors.
+
 **Token-level loss** (172,166 held-out positions, difference from the unmodified model in nats per token, negative is better)
+
+| Recipient | Unmodified loss | Graft, the right rows | Graft, rows of another position |
+|---|---:|---:|---:|
+| Original | 2.0232 | **−0.0191 ± 0.0009** | +0.0146 |
+| Abliterated variant | 2.0964 | **−0.0223 ± 0.0009** | +0.0158 |
+
+The adapter trained on the abliterated variant gives the same gain on the original without retraining. Controls, on the abliterated variant:
 
 | Adapter | Rows at evaluation | Difference |
 |---|---|---:|
@@ -135,6 +147,18 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 
 **Question-answering benchmark** (32 questions each from four datasets, thinking budget 2,048 tokens, temperature 0)
 
+Original weights:
+
+| | Unmodified | Graft |
+|---|---:|---:|
+| HLE-Gold | 11/32 | 13/32 |
+| GPQA-Diamond | 26/32 | 22/32 |
+| MMLU-ProX-JA | 27/32 | 27/32 |
+| AA-Omniscience | 8/32 | 7/32 |
+| **Overall** | **56.25%** | **53.91%** |
+
+Abliterated variant, with controls:
+
 | | Unmodified | Graft | Prefill only | Shuffled rows | Unmodified, 2nd run |
 |---|---:|---:|---:|---:|---:|
 | HLE-Gold | 5/32 | 5/32 | 5/32 | 6/32 | 9/32 |
@@ -143,8 +167,9 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 | AA-Omniscience | 6/32 | 6/32 | 7/32 | 7/32 | 6/32 |
 | **Overall** | **46.09%** | **45.31%** | 47.66% | 47.66% | 47.66% |
 
-- Graft against unmodified: 5 questions gained, 6 lost (McNemar p = 1.00). Graft against shuffled rows: p = 0.58.
-- Two runs of the same unmodified configuration disagree on 10 of the 128 questions, so every difference in the table is inside the noise.
+- Graft against unmodified: 7 questions gained and 10 lost on the original weights (McNemar p = 0.63), 5 gained and 6 lost on the abliterated variant (p = 1.00). Graft against shuffled rows: p = 0.58.
+- Two runs of the same unmodified configuration (abliterated variant) disagree on 10 of the 128 questions, so every graft-against-unmodified difference above is inside the noise.
+- The recipient matters more than the graft: the original weights answer 72 of 128 correctly, the abliterated variant 59 (16 questions gained, 3 lost, p = 0.004).
 - The benchmark has the same shape as the one published for NemoSand, which reports 46.88% → 55.47% for a different graft on a different model. That result is not reproduced here.
 - Details, grading and the differences from that benchmark: [docs/benchmark.md](docs/benchmark.md).
 
@@ -183,8 +208,8 @@ DeepSeek は 1 トークンごとにこの表から 48 行を引き、隠れ状�
 
 一通り動きますが、測れた効果は小さいです。
 
-- **トークン単位:** 未使用の Wikipedia 本文で、損失が 2.096 → 2.074 nats/トークン（パープレキシティ 8.14 → 7.96）。行を入れ替えた表では改善しないので、表の中身に由来する効果です。
-- **質問応答:** 128 問のベンチマークでは効果を検出できませんでした（46.09% → 45.31%、同じ構成を 2 回走らせたときのばらつきの内側）。
+- **トークン単位:** 未使用の Wikipedia 本文で、損失が約 1% 下がります。Meta 公式の重みそのままの元モデルで 2.023 → 2.004 nats/トークン、改変版（abliterated）で 2.096 → 2.074。行を入れ替えた表では改善しないので、表の中身に由来する効果です。
+- **質問応答:** 128 問のベンチマークでは効果を検出できませんでした（元モデルで 56.25% → 53.91%、改変版で 46.09% → 45.31%。どちらも同じ構成を 2 回走らせたときのばらつきの内側）。
 - **コスト:** 生成速度は 8.2 → 7.9 トークン/秒。表は RAM にもページキャッシュにも載りません。
 
 ### 仕組み
@@ -285,7 +310,19 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 
 ### 現状の結果
 
+本体は 2 種類で試しました。どちらも Q8_0 の GGUF です。
+
+- **元モデル:** Meta 公式の重みそのままの Muse Glimmer 1.5 30B（unsloth が公開している GGUF）。
+- **改変版:** CHiPS-Abliterated。開発はこちらで進めました。元モデルとの違いは 731 テンソル中 13 個です。
+
 **トークン単位の損失**（学習に使っていない 172,166 位置。無改造モデルとの差、nats/トークン、負が改善）
+
+| 本体 | 無改造の損失 | 移植（正しい行） | 移植（別の位置の行） |
+|---|---:|---:|---:|
+| 元モデル | 2.0232 | **−0.0191 ± 0.0009** | +0.0146 |
+| 改変版 | 2.0964 | **−0.0223 ± 0.0009** | +0.0158 |
+
+改変版で学習したアダプタは、学習し直さなくても元モデルで同じように効きます。対照実験（改変版）:
 
 | アダプタ | 評価時の行 | 差 |
 |---|---|---:|
@@ -304,6 +341,18 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 
 **質問応答ベンチマーク**（4 データセットから各 32 問、思考上限 2,048 トークン、温度 0）
 
+元モデル:
+
+| | 無改造 | 移植 |
+|---|---:|---:|
+| HLE-Gold | 11/32 | 13/32 |
+| GPQA-Diamond | 26/32 | 22/32 |
+| MMLU-ProX-JA | 27/32 | 27/32 |
+| AA-Omniscience | 8/32 | 7/32 |
+| **総合** | **56.25%** | **53.91%** |
+
+改変版（対照つき）:
+
 | | 無改造 | 移植 | Prefill のみ | 行を入れ替えた表 | 無改造（2 回目） |
 |---|---:|---:|---:|---:|---:|
 | HLE-Gold | 5/32 | 5/32 | 5/32 | 6/32 | 9/32 |
@@ -312,8 +361,9 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 | AA-Omniscience | 6/32 | 6/32 | 7/32 | 7/32 | 6/32 |
 | **総合** | **46.09%** | **45.31%** | 47.66% | 47.66% | 47.66% |
 
-- 移植と無改造の比較: 正解に変わった問題 5、誤答に変わった問題 6（McNemar p = 1.00）。移植と「行を入れ替えた表」の比較は p = 0.58。
-- 同じ無改造の構成を 2 回走らせると、128 問中 10 問で正誤が入れ替わります。表の中の差はすべてこのばらつきの内側です。
+- 移植と無改造の比較: 元モデルでは正解に変わった問題 7、誤答に変わった問題 10（McNemar p = 0.63）。改変版では 5 と 6（p = 1.00）。移植と「行を入れ替えた表」の比較は p = 0.58。
+- 同じ無改造の構成（改変版）を 2 回走らせると、128 問中 10 問で正誤が入れ替わります。上の「移植と無改造」の差はすべてこのばらつきの内側です。
+- 移植の有無より本体の違いのほうが大きく出ます。元モデルは 128 問中 72 問、改変版は 59 問に正解しました（正解に変わった問題 16、誤答に変わった問題 3、p = 0.004）。
 - ベンチマークの形は NemoSand で公開されたものに合わせました。そちらは別のモデルへの別方式の移植で 46.88% → 55.47% と報告していますが、ここでは再現していません。
 - 詳細、採点方法、元のベンチマークとの違いは [docs/benchmark.md](docs/benchmark.md) にあります。
 
