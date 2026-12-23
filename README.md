@@ -69,3 +69,10 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ```
 
 モデルファイルが無い環境では、それを必要とするテストはスキップされる。
+
+## ライセンス
+
+MIT（[LICENSE](LICENSE)）。
+
+- `patches/llama.cpp/` は llama.cpp（MIT）への変更。
+- DeepSeek と Muse Glimmer の重み、学習済みアダプタ、ベンチマークの問題と回答はこのリポジトリに含まれない。
