@@ -3,7 +3,8 @@
 # then the open questions are judged by the unmodified model.
 #   tools/bench/run_all.sh [configuration ...]      (default: base graft prefill shuffled)
 # Environment: RESULTS (output directory, data/bench/results), BUDGET (thinking budget, 2048),
-# MAX_TOKENS (thinking and answer together, BUDGET + 2048) and what tools/bench/server.sh reads.
+# MAX_TOKENS (thinking and answer together, BUDGET + 2048), FILL_IDLE (0 to leave idle slots idle at
+# the end of a run, see tools/bench/fill_idle.py) and what tools/bench/server.sh reads.
 set -uo pipefail
 configs=("$@")
 [ ${#configs[@]} -eq 0 ] && configs=(base graft prefill shuffled)
@@ -23,8 +24,14 @@ stop_server() {
 for config in "${configs[@]}"; do
   echo "$(date +%T) $config: start"
   tools/bench/server.sh "$config" || exit 1
+  fill_pid=
+  if [ "${FILL_IDLE:-1}" = 1 ]; then
+    "$py" tools/bench/fill_idle.py --results "$out/$config.jsonl" --parallel "${NP:-32}" > "$logs/fill_$config.log" 2>&1 &
+    fill_pid=$!
+  fi
   "$py" tools/bench/run.py --config "$config" --out "$out/$config.jsonl" --parallel "${NP:-32}" \
       --budget "$budget" --max-tokens "${MAX_TOKENS:-$((budget + 2048))}"
+  [ -n "$fill_pid" ] && kill "$fill_pid" 2>/dev/null
   stop_server
 done
 
