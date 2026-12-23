@@ -168,6 +168,7 @@ Abliterated variant, with controls:
 | **Overall** | **46.09%** | **45.31%** | 47.66% | 47.66% | 47.66% |
 
 - Graft against unmodified: 7 questions gained and 10 lost on the original weights (McNemar p = 0.63), 5 gained and 6 lost on the abliterated variant (p = 1.00). Graft against shuffled rows: p = 0.58.
+- A looser thinking budget does not bring the graft out. With 8,192 thinking tokens on the original weights, unmodified scores 79 of 128 and the graft 77 (4 gained, 6 lost, p = 0.75). The budget itself appears to help both (72 → 79 and 69 → 77; p = 0.14 and 0.10).
 - Two runs of the same unmodified configuration (abliterated variant) disagree on 10 of the 128 questions, so every graft-against-unmodified difference above is inside the noise.
 - The recipient matters more than the graft: the original weights answer 72 of 128 correctly, the abliterated variant 59 (16 questions gained, 3 lost, p = 0.004).
 - The benchmark has the same shape as the one published for NemoSand, which reports 46.88% → 55.47% for a different graft on a different model. That result is not reproduced here.
@@ -362,6 +363,7 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 | **総合** | **46.09%** | **45.31%** | 47.66% | 47.66% | 47.66% |
 
 - 移植と無改造の比較: 元モデルでは正解に変わった問題 7、誤答に変わった問題 10（McNemar p = 0.63）。改変版では 5 と 6（p = 1.00）。移植と「行を入れ替えた表」の比較は p = 0.58。
+- 思考上限を緩めても移植の効果は現れません。元モデルで上限を 8,192 トークンにすると、無改造は 128 問中 79 問、移植は 77 問に正解しました（正解に変わった問題 4、誤答に変わった問題 6、p = 0.75）。上限を緩めること自体はどちらにも効いているように見えます（72 → 79、69 → 77。p = 0.14 と 0.10）。
 - 同じ無改造の構成（改変版）を 2 回走らせると、128 問中 10 問で正誤が入れ替わります。上の「移植と無改造」の差はすべてこのばらつきの内側です。
 - 移植の有無より本体の違いのほうが大きく出ます。元モデルは 128 問中 72 問、改変版は 59 問に正解しました（正解に変わった問題 16、誤答に変わった問題 3、p = 0.004）。
 - ベンチマークの形は NemoSand で公開されたものに合わせました。そちらは別のモデルへの別方式の移植で 46.88% → 55.47% と報告していますが、ここでは再現していません。

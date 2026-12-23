@@ -2,7 +2,8 @@
 # Start llama-server for one configuration of the benchmark and wait until it answers.
 #   tools/bench/server.sh <base|graft|prefill|shuffled|judge> [port]
 # Environment: LLAMA_BIN (build/bin of the patched llama.cpp), GLIMMER_GGUF, ADAPTER_GGUF,
-# ENGRAM_TABLE, DONOR_VOCAB, NP (parallel slots, 32), BUDGET (thinking budget, 2048), SCRAMBLE_SEED.
+# ENGRAM_TABLE, DONOR_VOCAB, NP (parallel slots, 32), BUDGET (thinking budget, 2048),
+# CTX_PER_SLOT (context of one slot, 8192), SCRAMBLE_SEED.
 set -euo pipefail
 config=$1
 port=${2:-8090}
@@ -13,10 +14,11 @@ ENGRAM_TABLE=${ENGRAM_TABLE:-$HOME/models/DeepSeek-V4.1-Flash-1214-GGUF/engram/D
 DONOR_VOCAB=${DONOR_VOCAB:-$HOME/models/DeepSeek-V4.1-Flash-1214-GGUF/vocab-only/DeepSeek-V4.1-Flash-1214-vocab.gguf}
 NP=${NP:-32}
 BUDGET=${BUDGET:-2048}
+CTX_PER_SLOT=${CTX_PER_SLOT:-8192}
 logs=data/bench/logs
 mkdir -p "$logs"
 
-args=(-m "$GLIMMER_GGUF" -ngl 999 -c $((NP * 8192)) -np "$NP" --reasoning-budget "$BUDGET"
+args=(-m "$GLIMMER_GGUF" -ngl 999 -c $((NP * CTX_PER_SLOT)) -np "$NP" --reasoning-budget "$BUDGET"
       --host 127.0.0.1 --port "$port" --no-webui --cache-ram 0)
 env=()
 case $config in

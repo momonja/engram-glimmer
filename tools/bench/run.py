@@ -15,7 +15,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 
-def post(base: str, path: str, body: dict, timeout: float = 7200) -> dict:
+def post(base: str, path: str, body: dict, timeout: float = 43200) -> dict:
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.load(resp)
