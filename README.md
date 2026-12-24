@@ -168,7 +168,7 @@ Abliterated variant, with controls:
 | **Overall** | **46.09%** | **45.31%** | 47.66% | 47.66% | 47.66% |
 
 - Graft against unmodified: 7 questions gained and 10 lost on the original weights (McNemar p = 0.63), 5 gained and 6 lost on the abliterated variant (p = 1.00). Graft against shuffled rows: p = 0.58.
-- A looser thinking budget does not bring the graft out. On the original weights, unmodified against graft is 72 / 69 with 2,048 thinking tokens, 79 / 77 with 8,192 and 84 / 82 with 16,384 (p = 0.63, 0.75, 0.73). The budget itself helps both configurations (2,048 → 16,384: p = 0.012 and 0.011).
+- A looser thinking budget does not bring the graft out. On the original weights, unmodified against graft is 72 / 69 with 2,048 thinking tokens, 79 / 77 with 8,192, 84 / 82 with 16,384 and 84 / 82 with 32,768 (p = 0.63, 0.75, 0.73, 0.73). The budget itself helps both configurations up to 16,384 (2,048 → 16,384: p = 0.012 and 0.011) and then levels off.
 - Two runs of the same unmodified configuration (abliterated variant) disagree on 10 of the 128 questions, so every graft-against-unmodified difference above is inside the noise.
 - The recipient matters more than the graft: the original weights answer 72 of 128 correctly, the abliterated variant 59 (16 questions gained, 3 lost, p = 0.004).
 - The benchmark has the same shape as the one published for NemoSand, which reports 46.88% → 55.47% for a different graft on a different model. That result is not reproduced here.
@@ -363,7 +363,7 @@ $L/build/bin/llama-server -m $R --shard out/adapter.gguf -ngl 999
 | **総合** | **46.09%** | **45.31%** | 47.66% | 47.66% | 47.66% |
 
 - 移植と無改造の比較: 元モデルでは正解に変わった問題 7、誤答に変わった問題 10（McNemar p = 0.63）。改変版では 5 と 6（p = 1.00）。移植と「行を入れ替えた表」の比較は p = 0.58。
-- 思考上限を緩めても移植の効果は現れません。元モデルでの正答数（無改造 / 移植）は、上限 2,048 トークンで 72 / 69、8,192 で 79 / 77、16,384 で 84 / 82 でした（p = 0.63、0.75、0.73）。上限を緩めること自体はどちらの構成にも効きます（2,048 → 16,384 で p = 0.012 と 0.011）。
+- 思考上限を緩めても移植の効果は現れません。元モデルでの正答数（無改造 / 移植）は、上限 2,048 トークンで 72 / 69、8,192 で 79 / 77、16,384 で 84 / 82、32,768 で 84 / 82 でした（p = 0.63、0.75、0.73、0.73）。上限を緩めること自体は 16,384 まではどちらの構成にも効き（2,048 → 16,384 で p = 0.012 と 0.011）、そこで頭打ちになります。
 - 同じ無改造の構成（改変版）を 2 回走らせると、128 問中 10 問で正誤が入れ替わります。上の「移植と無改造」の差はすべてこのばらつきの内側です。
 - 移植の有無より本体の違いのほうが大きく出ます。元モデルは 128 問中 72 問、改変版は 59 問に正解しました（正解に変わった問題 16、誤答に変わった問題 3、p = 0.004）。
 - ベンチマークの形は NemoSand で公開されたものに合わせました。そちらは別のモデルへの別方式の移植で 46.88% → 55.47% と報告していますが、ここでは再現していません。
