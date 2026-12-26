@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engram 移植ベンチマーク結果</title>
+<meta name="claude:search" content="DeepSeek の Engram を Muse Glimmer 1.5 30B に移植したときの質問応答ベンチマークの結果をまとめた日本語のレポート。128 問の正答率を無改造・移植・対照の構成で比べた横棒グラフ、正誤が入れ替わった問題数のグラフ、データセット別の表を読む。白地に青と橙の図表が並ぶ一枚のページ。LLM 評価レポート、ベンチマークサマリー。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+JP:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one reading column of white cards on a quiet plane; summary tiles first, then three figures, then tables. */
+:root {
+  color-scheme: light;
+  --plane: #f6f7f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --hairline: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.10);
+  --chip: #eef0f3;
+  --series-1: #257de0;   /* unmodified */
+  --series-2: #f47230;   /* graft */
+  --series-3: #00b894;   /* control */
+  --gain: #257de0;
+  --loss: #ec4647;
+  --meter: #257de0;
+  --meter-track: #cce3fd;
+  --font-body: "IBM Plex Sans JP", system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --plane: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --hairline: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --chip: #262626;
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --gain: #338ced;
+    --loss: #eb6263;
+    --meter: #338ced;
+    --meter-track: #0e3d7e;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --plane: #0b0b0b;
+  --surface: #191919;
+  --ink: #efefef;
+  --ink-2: #9c9c9c;
+  --hairline: #303030;
+  --axis: #474747;
+  --border: rgba(255, 255, 255, 0.10);
+  --chip: #262626;
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --gain: #338ced;
+  --loss: #eb6263;
+  --meter: #338ced;
+  --meter-track: #0e3d7e;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--plane);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.75;
+}
+main {
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 40px 20px 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+h1, h2, h3 { text-wrap: balance; margin: 0; font-weight: 600; }
+h1 { font-size: 30px; line-height: 1.35; letter-spacing: 0.01em; }
+h2 { font-size: 19px; line-height: 1.45; }
+p { margin: 0; }
+a { color: inherit; text-underline-offset: 3px; }
+a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; border-radius: 4px; }
+
+.eyebrow { font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); letter-spacing: 0.04em; }
+header { display: flex; flex-direction: column; gap: 12px; padding: 8px 0 4px; }
+.lead { max-width: 44em; color: var(--ink); }
+.lead + .lead { color: var(--ink-2); }
+
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.tile {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 16px 16px 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.tile .label { font-size: 12.5px; color: var(--ink-2); line-height: 1.5; }
+.tile .value { font-size: 27px; font-weight: 600; line-height: 1.2; letter-spacing: 0.01em; }
+.tile .value small { font-size: 15px; font-weight: 500; color: var(--ink-2); margin: 0 2px; }
+.tile .note { font-size: 12.5px; color: var(--ink-2); line-height: 1.55; }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 24px; display: flex; flex-direction: column; gap: 16px; min-width: 0;
+}
+.card > .sub { color: var(--ink-2); font-size: 14px; max-width: 46em; margin-top: -8px; }
+.takeaway { font-size: 14px; max-width: 46em; }
+.takeaway b { font-weight: 600; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.key-ci { width: 22px; height: 0; border-top: 1.5px solid var(--ink-2); position: relative; flex: none; }
+.key-ci::before, .key-ci::after { content: ""; position: absolute; top: -5px; height: 9px; border-left: 1.5px solid var(--ink-2); }
+.key-ci::before { left: 0; } .key-ci::after { right: 0; }
+
+/* bar charts built from rows: label | plot */
+.chart { display: flex; flex-direction: column; gap: 2px; }
+.group-title { font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
+.group-title:first-child { margin-top: 0; }
+.row { display: grid; grid-template-columns: 190px minmax(0, 1fr); align-items: center; gap: 12px; padding: 4px 6px; margin: 0 -6px; border-radius: 6px; }
+.row:hover, .row:focus-visible { background: var(--chip); }
+.row .name { font-size: 13.5px; line-height: 1.4; }
+.row .name small { display: block; font-size: 12px; color: var(--ink-2); }
+.plot { position: relative; height: 26px; }
+.plot .grid { position: absolute; top: -4px; bottom: -4px; width: 1px; background: var(--hairline); }
+.plot .grid.base { background: var(--axis); }
+.bar { position: absolute; top: 4px; height: 18px; border-radius: 0 4px 4px 0; }
+.bar.left { border-radius: 4px 0 0 4px; }
+.ci { position: absolute; top: 12.25px; height: 0; border-top: 1.5px solid var(--ink); opacity: 0.75; }
+.ci::before, .ci::after { content: ""; position: absolute; top: -5.25px; height: 9px; border-left: 1.5px solid var(--ink); }
+.ci::before { left: 0; } .ci::after { right: 0; }
+.val { position: absolute; top: 0; height: 26px; display: flex; align-items: center; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.axis { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 12px; padding: 0 6px; margin: 2px -6px 0; }
+.axis .ticks { position: relative; height: 20px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.axis .ticks span { position: absolute; top: 2px; transform: translateX(-50%); white-space: nowrap; }
+.axis .ticks span:first-child { transform: none; }
+.axis .ticks span:last-child { transform: translateX(-100%); }
+
+.row.flip { grid-template-columns: 190px minmax(0, 1fr) 150px; }
+.axis.flip { grid-template-columns: 190px minmax(0, 1fr) 150px; }
+.verdict { font-size: 12.5px; color: var(--ink-2); line-height: 1.45; font-variant-numeric: tabular-nums; }
+.verdict b { color: var(--ink); font-weight: 600; }
+
+.table-wrap { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { padding: 9px 10px; text-align: right; border-bottom: 1px solid var(--hairline); vertical-align: middle; white-space: nowrap; font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; white-space: normal; min-width: 150px; }
+thead th { font-weight: 500; color: var(--ink-2); font-size: 12.5px; line-height: 1.45; vertical-align: bottom; }
+thead tr.groups th { border-bottom: none; padding-bottom: 0; color: var(--ink); font-weight: 600; text-align: center; }
+thead tr.groups th span { display: block; border-bottom: 1px solid var(--axis); padding-bottom: 6px; }
+tbody tr:last-child td { border-bottom: none; }
+tr.total td { font-weight: 600; }
+.cellbar { display: block; height: 4px; border-radius: 2px; background: var(--meter-track); margin-top: 5px; min-width: 56px; }
+.cellbar i { display: block; height: 100%; border-radius: 2px; background: var(--meter); }
+td.sep, th.sep { border-left: 1px solid var(--hairline); }
+
+.cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+ul.plain { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+ul.plain li::marker { color: var(--ink-2); }
+footer { font-size: 13px; color: var(--ink-2); padding: 4px 4px 0; }
+
+#tip {
+  position: fixed; z-index: 10; pointer-events: none; max-width: 280px;
+  background: var(--ink); color: var(--surface); font-size: 12.5px; line-height: 1.55;
+  padding: 8px 10px; border-radius: 6px; opacity: 0; transition: opacity 0.08s;
+  font-variant-numeric: tabular-nums; white-space: pre-line;
+}
+#tip.on { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { #tip { transition: none; } }
+
+@media (max-width: 820px) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cols { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 620px) {
+  main { padding: 24px 16px 48px; }
+  h1 { font-size: 24px; }
+  .card { padding: 18px 16px; }
+  .row, .row.flip { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 6px; }
+  .axis, .axis.flip { grid-template-columns: minmax(0, 1fr); }
+  .axis > :first-child, .axis.flip > :last-child { display: none; }
+  .row.flip .verdict { padding-top: 2px; }
+}
+@media (max-width: 420px) {
+  .tiles { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">engram-glimmer ・ 質問応答ベンチマーク ・ 2026-12-23〜24</div>
+    <h1>Engram を移植しても、正答率は変わらなかった</h1>
+    <p class="lead">DeepSeek-V4.1-Flash の Engram（n-gram ハッシュ表）を Muse Glimmer 1.5 30B に移植し、128 問の質問応答で「無改造」と「移植あり」を比べました。本体は Meta 公式の重みそのままの元モデルと、その改変版（abliterated）の 2 種類です。</p>
+    <p class="lead">どちらの本体でも、移植による差は同じ構成をもう一度走らせたときのばらつきより小さく、効果は検出できませんでした。差がはっきり出たのは、移植の有無ではなく本体の違いです。</p>
+    <p class="lead">思考を途中で打ち切っているせいで効果が隠れている可能性も調べました。元モデルで思考上限を 2,048 から 32,768 トークンまで緩めると、正答数は上限 16,384 まで増えましたが、移植と無改造の差は変わりませんでした。</p>
+  </header>
+
+  <section class="tiles" aria-label="主な数字">
+    <div class="tile">
+      <div class="label">元モデル：無改造 → 移植</div>
+      <div class="value">56.3<small>→</small>53.9<small>%</small></div>
+      <div class="note">72 問 → 69 問。p = 0.63</div>
+    </div>
+    <div class="tile">
+      <div class="label">改変版：無改造 → 移植</div>
+      <div class="value">46.1<small>→</small>45.3<small>%</small></div>
+      <div class="note">59 問 → 58 問。p = 1.00</div>
+    </div>
+    <div class="tile">
+      <div class="label">同じ構成を 2 回走らせたときに正誤が入れ替わる問題</div>
+      <div class="value">10<small>/ 128 問</small></div>
+      <div class="note">温度 0 でも起きる、測定のばらつき</div>
+    </div>
+    <div class="tile">
+      <div class="label">本体の違い：改変版 → 元モデル（無改造どうし）</div>
+      <div class="value">+13<small>問</small></div>
+      <div class="note">59 問 → 72 問。p = 0.004</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>総合正答率</h2>
+    <p class="sub">128 問のうち正解した割合。横線は 95% 信頼区間（Wilson）で、128 問ではおよそ ±9 ポイントの幅があります。</p>
+    <div class="legend" id="legend-acc"></div>
+    <div class="chart" id="chart-acc"></div>
+    <p class="takeaway"><b>読み方：</b>同じ本体の中では、どの構成の信頼区間も大きく重なります。移植（橙）は無改造（青）より高くも低くもなく、対照（緑）とも区別がつきません。</p>
+  </section>
+
+  <section class="card">
+    <h2>正誤が入れ替わった問題数</h2>
+    <p class="sub">同じ 128 問を 2 つの構成で比べ、正誤が変わった問題だけを数えました。右が「正解に変わった」、左が「誤答に変わった」です。</p>
+    <div class="legend" id="legend-flip"></div>
+    <div class="chart" id="chart-flip"></div>
+    <p class="takeaway"><b>読み方：</b>いちばん上は、何も変えずにもう一度走らせただけの結果です。移植や対照との比較（中の 4 行）はそれと同じ形で、左右がほぼ釣り合っています。本体を替えた比較（下）だけが右に大きく偏ります。</p>
+  </section>
+
+  <section class="card">
+    <h2>データセット別の正答数</h2>
+    <p class="sub">各データセット 32 問。数字は正答数、下の線は 32 問に対する割合です。</p>
+    <div class="table-wrap"><table id="table-ds"></table></div>
+    <p class="takeaway"><b>読み方：</b>データセット単位の増減（元モデルの GPQA で −4、HLE で +2 など）は、改変版の無改造 1 回目と 2 回目の間の動き（HLE で 5 → 9）と同じ大きさです。32 問ずつでは個別の差は読み取れません。</p>
+  </section>
+
+  <section class="card">
+    <h2>生成の様子</h2>
+    <p class="sub">元のポストは、移植で生成トークン数・思考の打ち切り・迷いの表現が減ると報告しています。ここでは、どれも構成間でほとんど動きませんでした。</p>
+    <div class="table-wrap"><table id="table-gen"></table></div>
+    <p class="takeaway"><b>読み方：</b>列の間の差より、本体の間の差のほうが大きく出ています。元モデルは考える量が少なく、打ち切られる回数も少なめです。所要時間は無改造の 2 回の間でも 9% 違うので、移植の影響とは言えません。</p>
+  </section>
+
+  <section class="card">
+    <h2>思考上限を緩めた実験</h2>
+    <p class="sub">元モデルで、思考に使えるトークン数の上限を 2,048 → 8,192 → 16,384 → 32,768 と上げ、同じ 128 問で無改造と移植を比べました。上限に達すると思考は打ち切られ、回答に移ります。</p>
+    <div class="legend" id="legend-budget"></div>
+    <div class="chart" id="chart-budget"></div>
+    <p class="takeaway"><b>読み方：</b>上限を上げると、無改造（青）も移植（橙）も同じように伸び、16,384 で頭打ちになります。どの上限でも移植は無改造より 2〜3 問少なく、信頼区間はほぼ重なっています。</p>
+    <div class="legend" id="legend-budget-flip"></div>
+    <div class="chart" id="chart-budget-flip"></div>
+    <p class="takeaway"><b>読み方：</b>上の 4 行は移植と無改造の比較で、どの上限でも左右が釣り合っています。下の 4 行は上限どうしの比較です。2,048 から 16,384 に緩めると右に大きく偏り、16,384 から 32,768 では動きません。</p>
+    <div class="table-wrap"><table id="table-budget"></table></div>
+    <p class="takeaway"><b>読み方：</b>伸びたのは主に HLE-Gold です。上限 32,768 でも 10〜12 問は上限まで考え切っていて、その大半が HLE-Gold です。思考の長さは、移植の有無でほとんど変わりません。</p>
+  </section>
+
+  <div class="cols">
+    <section class="card">
+      <h2>元のポストとの比較</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th></th><th>無改造</th><th>移植</th><th>p</th></tr></thead>
+        <tbody>
+          <tr><td>NemoSand（ポストの値）<br><span style="color:var(--ink-2);font-size:12.5px">Mistral 5 Nano、追加学習なし</span></td><td>46.88%</td><td>55.47%</td><td>0.0074</td></tr>
+          <tr><td>本プロジェクト：元モデル</td><td>56.25%</td><td>53.91%</td><td>0.63</td></tr>
+          <tr><td>本プロジェクト：改変版</td><td>46.09%</td><td>45.31%</td><td>1.00</td></tr>
+        </tbody>
+      </table></div>
+      <p class="takeaway">形式は同じ（4 データセット × 32 問、思考上限 2,048 トークン）ですが、問題は独自に抽出した 128 問で、本体のモデルも移植の方式も違います。ポストの結果を再現できたわけでも、否定できたわけでもありません。</p>
+    </section>
+    <section class="card">
+      <h2>なぜ動かないと考えられるか</h2>
+      <ul class="plain">
+        <li>この移植は、出力直前（LM ヘッドの手前）の 1 か所に足すだけで、途中の層の計算には入りません。</li>
+        <li>トークン単位の効果は約 1% です（未使用の Wikipedia で、損失が元モデル 2.023 → 2.004、改変版 2.096 → 2.074）。</li>
+        <li>最も確率の高いトークンの正解率はほぼ変わらないので、2,000 トークン考えてから答える問題の正誤までは届かないと見ています。</li>
+        <li>思考上限を 32,768 トークンまで緩めても差は変わらなかったので、思考の打ち切りが効果を隠していたわけではありません。</li>
+      </ul>
+    </section>
+  </div>
+
+  <div class="cols">
+    <section class="card">
+      <h2>条件</h2>
+      <ul class="plain">
+        <li>問題：HLE-Gold、GPQA-Diamond、MMLU-ProX-JA、AA-Omniscience から各 32 問を固定シードで抽出。全構成で同じ 128 問。</li>
+        <li>本体：Muse Glimmer 1.5 30B の Q8_0。元モデルは Meta 公式の重み、改変版は CHiPS-Abliterated（731 テンソル中 13 個が違う）。</li>
+        <li>実行：llama.cpp、思考上限 2,048 トークン（思考上限の実験では 8,192・16,384・32,768）、温度 0、32 並列、DGX Spark 1 台。</li>
+        <li>採点：多肢選択は回答の文字。自由記述はローカルの判定モデルで採点し、構成名を伏せて全件を見直した。</li>
+        <li>検定：対応のある正確検定（McNemar、両側）。</li>
+      </ul>
+    </section>
+    <section class="card">
+      <h2>注意点</h2>
+      <ul class="plain">
+        <li>128 問では数問（数ポイント）の差は見分けられません。小さな効果があるかどうかは、この規模では分かりません。</li>
+        <li>元モデルで走らせたのは無改造と移植の 2 構成だけです。Prefill のみ・行を入れ替えた表・再実行は改変版だけで測りました。</li>
+        <li>思考上限の実験は、各上限で無改造と移植を 1 回ずつ走らせただけです。4 回とも同じ 128 問なので、上限ごとの結果は独立ではありません。</li>
+        <li>「Prefill のみ」は、この設計では最初の生成トークンにしか効きません。</li>
+        <li>AA-Omniscience では、元モデルは 32 問中 18 問で「I don't know」と答えました。改変版はほぼ全問に答えて 26 問を間違えています。</li>
+      </ul>
+    </section>
+  </div>
+
+  <footer>コード・採点方法・詳細な記録：<a href="https://github.com/momonja/engram-glimmer">github.com/momonja/engram-glimmer</a>（docs/benchmark.md）</footer>
+</main>
+<div id="tip" role="status" aria-live="polite"></div>
+
+<script>
+const N = 128;
+const DATASETS = ["HLE-Gold", "GPQA-Diamond", "MMLU-ProX-JA", "AA-Omniscience"];
+// correct answers per dataset (of 32 each), and what the run generated
+const RUNS = [
+  { id: "o_base",  model: "元モデル", name: "無改造",           kind: "base",    ds: [11, 26, 27, 8], tokens: 1881, cut: 85, hes: 8.83, sec: 40.7 },
+  { id: "o_graft", model: "元モデル", name: "移植",             kind: "graft",   ds: [13, 22, 27, 7], tokens: 1891, cut: 86, hes: 8.82, sec: 39.6 },
+  { id: "a_base",  model: "改変版",   name: "無改造",           kind: "base",    ds: [5, 23, 25, 6],  tokens: 2065, cut: 98, hes: 8.95, sec: 52.2 },
+  { id: "a_base2", model: "改変版",   name: "無改造（2 回目）", kind: "base",    ds: [9, 21, 25, 6],  tokens: 2024, cut: 94, hes: 9.64, sec: 47.3 },
+  { id: "a_graft", model: "改変版",   name: "移植",             kind: "graft",   ds: [5, 23, 24, 6],  tokens: 2066, cut: 96, hes: 8.89, sec: 49.4 },
+  { id: "a_pre",   model: "改変版",   name: "Prefill のみ",     kind: "control", ds: [5, 23, 26, 7],  tokens: 2045, cut: 94, hes: 9.26, sec: 47.4, note: "プロンプト処理のときだけ表を引く" },
+  { id: "a_shuf",  model: "改変版",   name: "行を入れ替えた表", kind: "control", ds: [6, 23, 25, 7],  tokens: 2046, cut: 96, hes: 9.19, sec: 52.5, note: "別の n-gram の行を読ませる" },
+];
+RUNS.forEach(r => { r.correct = r.ds.reduce((a, b) => a + b, 0); });
+const MODELS = [
+  { key: "元モデル", title: "元モデル（Meta 公式の重み）" },
+  { key: "改変版",   title: "改変版（CHiPS-Abliterated）" },
+];
+const KIND = {
+  base:    { label: "無改造", color: "var(--series-1)" },
+  graft:   { label: "移植",   color: "var(--series-2)" },
+  control: { label: "対照（Prefill のみ／行を入れ替えた表）", color: "var(--series-3)" },
+};
+// paired comparisons on the same 128 questions: questions that became correct / became wrong
+const FLIPS = [
+  { name: "無改造 2 回目 と 1 回目", sub: "改変版・何も変えていない", gain: 6,  loss: 4,  p: 0.75 },
+  { name: "移植 と 無改造",           sub: "元モデル",                 gain: 7,  loss: 10, p: 0.63 },
+  { name: "移植 と 無改造",           sub: "改変版",                   gain: 5,  loss: 6,  p: 1.00 },
+  { name: "Prefill のみ と 無改造",   sub: "改変版",                   gain: 5,  loss: 3,  p: 0.73 },
+  { name: "行を入れ替えた表 と 無改造", sub: "改変版",                 gain: 6,  loss: 4,  p: 0.75 },
+  { name: "元モデル と 改変版",       sub: "無改造どうし",             gain: 16, loss: 3,  p: 0.004 },
+];
+
+// thinking-budget experiment on the original weights: same questions, budget raised step by step
+const BUDGETS = [2048, 8192, 16384, 32768];
+const fmt = n => n.toLocaleString("ja-JP");
+const BRUNS = [
+  { b: 2048,  name: "無改造", kind: "base",  ds: [11, 26, 27, 8], think: 1736, cut: 85 },
+  { b: 2048,  name: "移植",   kind: "graft", ds: [13, 22, 27, 7], think: 1753, cut: 86 },
+  { b: 8192,  name: "無改造", kind: "base",  ds: [16, 25, 30, 8], think: 4351, cut: 36 },
+  { b: 8192,  name: "移植",   kind: "graft", ds: [15, 26, 29, 7], think: 4381, cut: 40 },
+  { b: 16384, name: "無改造", kind: "base",  ds: [19, 26, 30, 9], think: 5774, cut: 22 },
+  { b: 16384, name: "移植",   kind: "graft", ds: [19, 27, 30, 6], think: 6320, cut: 25 },
+  { b: 32768, name: "無改造", kind: "base",  ds: [19, 26, 30, 9], think: 8125, cut: 10 },
+  { b: 32768, name: "移植",   kind: "graft", ds: [19, 28, 29, 6], think: 8118, cut: 12 },
+];
+BRUNS.forEach(r => { r.correct = r.ds.reduce((a, b) => a + b, 0); r.model = "上限 " + fmt(r.b); });
+const BGROUPS = BUDGETS.map(b => ({ key: "上限 " + fmt(b), title: "思考上限 " + fmt(b) + " トークン" }));
+const BFLIPS = [
+  { name: "移植 と 無改造", sub: "上限 2,048",  gain: 7, loss: 10, p: 0.63 },
+  { name: "移植 と 無改造", sub: "上限 8,192",  gain: 4, loss: 6,  p: 0.75 },
+  { name: "移植 と 無改造", sub: "上限 16,384", gain: 3, loss: 5,  p: 0.73 },
+  { name: "移植 と 無改造", sub: "上限 32,768", gain: 3, loss: 5,  p: 0.73 },
+  { name: "上限 16,384 と 2,048",  sub: "無改造どうし", gain: 16, loss: 4, p: 0.012 },
+  { name: "上限 16,384 と 2,048",  sub: "移植どうし",   gain: 18, loss: 5, p: 0.011 },
+  { name: "上限 32,768 と 16,384", sub: "無改造どうし", gain: 1,  loss: 1, p: 1.00 },
+  { name: "上限 32,768 と 16,384", sub: "移植どうし",   gain: 2,  loss: 2, p: 1.00 },
+];
+
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const pct = (x, d = 1) => (100 * x).toFixed(d) + "%";
+function wilson(k, n) {
+  const z = 1.96, p = k / n, d = 1 + z * z / n;
+  const c = (p + z * z / (2 * n)) / d, h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d;
+  return [c - h, c + h];
+}
+
+// ---- overall accuracy
+function accuracyChart(id, runs, groups, kinds) {
+  const legend = document.getElementById("legend-" + id);
+  for (const k of kinds) legend.append(el("span", "", `<i class="swatch" style="background:${KIND[k].color}"></i>${KIND[k].label}`));
+  legend.append(el("span", "", `<i class="key-ci"></i>95% 信頼区間`));
+  const chart = document.getElementById("chart-" + id);
+  const ticks = [0, 25, 50, 75, 100];
+  for (const m of groups) {
+    chart.append(el("div", "group-title", m.title));
+    for (const r of runs.filter(r => r.model === m.key)) {
+      const [lo, hi] = wilson(r.correct, N), acc = r.correct / N;
+      const row = el("div", "row");
+      row.tabIndex = 0;
+      row.dataset.tip = `${m.key}・${r.name}\n正答 ${r.correct} / ${N} 問（${pct(acc, 2)}）\n95% 信頼区間 ${pct(lo)} 〜 ${pct(hi)}` + (r.note ? `\n${r.note}` : "");
+      row.append(el("div", "name", r.name));
+      const plot = el("div", "plot");
+      ticks.forEach((t, i) => { const g = el("i", "grid" + (i === 0 ? " base" : "")); g.style.left = t + "%"; plot.append(g); });
+      const bar = el("div", "bar"); bar.style.cssText = `left:0;width:${100 * acc}%;background:${KIND[r.kind].color}`;
+      const ci = el("div", "ci"); ci.style.cssText = `left:${100 * lo}%;width:${100 * (hi - lo)}%`;
+      const val = el("div", "val", pct(acc)); val.style.left = `calc(${100 * hi}% + 8px)`;
+      plot.append(bar, ci, val);
+      row.append(plot);
+      chart.append(row);
+    }
+  }
+  const axis = el("div", "axis");
+  const t = el("div", "ticks");
+  ticks.forEach(v => { const s = el("span", "", v + "%"); s.style.left = v + "%"; t.append(s); });
+  axis.append(el("div"), t);
+  chart.append(axis);
+}
+accuracyChart("acc", RUNS, MODELS, ["base", "graft", "control"]);
+accuracyChart("budget", BRUNS, BGROUPS, ["base", "graft"]);
+
+// ---- flipped questions
+function flipChart(id, flips) {
+  const legend = document.getElementById("legend-" + id);
+  legend.append(el("span", "", `<i class="swatch" style="background:var(--loss)"></i>誤答に変わった`), el("span", "", `<i class="swatch" style="background:var(--gain)"></i>正解に変わった`));
+  const chart = document.getElementById("chart-" + id);
+  const max = 20, ticks = [-20, -10, 0, 10, 20], x = v => 50 + 50 * v / max;
+  flips.forEach((f, i) => {
+    const net = f.gain - f.loss;
+    const row = el("div", "row flip");
+    row.tabIndex = 0;
+    row.dataset.tip = `${f.name}（${f.sub}）\n正解に変わった ${f.gain} 問、誤答に変わった ${f.loss} 問\n差し引き ${net > 0 ? "+" : ""}${net} 問、p = ${f.p}`;
+    row.append(el("div", "name", `${f.name}<small>${f.sub}</small>`));
+    const plot = el("div", "plot");
+    ticks.forEach(t => { const g = el("i", "grid" + (t === 0 ? " base" : "")); g.style.left = x(t) + "%"; plot.append(g); });
+    const loss = el("div", "bar left"); loss.style.cssText = `left:${x(-f.loss)}%;width:calc(${50 * f.loss / max}% - 1px);background:var(--loss)`;
+    const gain = el("div", "bar"); gain.style.cssText = `left:calc(50% + 1px);width:calc(${50 * f.gain / max}% - 1px);background:var(--gain)`;
+    const vl = el("div", "val", String(f.loss)); vl.style.cssText = `right:calc(${100 - x(-f.loss)}% + 6px)`;
+    const vg = el("div", "val", String(f.gain)); vg.style.cssText = `left:calc(${x(f.gain)}% + 6px)`;
+    plot.append(loss, gain, vl, vg);
+    const sig = f.p < 0.05;
+    row.append(plot, el("div", "verdict", `<b>${net > 0 ? "+" : net < 0 ? "−" : "±"}${Math.abs(net)} 問</b>、p = ${f.p.toFixed(f.p < 0.05 ? 3 : 2)}<br>${sig ? "偶然とは考えにくい" : "ばらつきの範囲"}`));
+    chart.append(row);
+  });
+  const axis = el("div", "axis flip");
+  const t = el("div", "ticks");
+  ticks.forEach(v => { const s = el("span", "", Math.abs(v) + " 問"); s.style.left = x(v) + "%"; t.append(s); });
+  axis.append(el("div"), t, el("div"));
+  chart.append(axis);
+}
+flipChart("flip", FLIPS);
+flipChart("budget-flip", BFLIPS);
+
+// ---- tables
+function tableParts(runs, groups) {
+  const sep = i => (i === 0 || runs[i - 1].model !== runs[i].model ? ' class="sep"' : "");
+  const head = `<thead><tr class="groups"><th></th>` +
+    groups.map(m => `<th colspan="${runs.filter(r => r.model === m.key).length}" class="sep"><span>${m.title}</span></th>`).join("") + `</tr><tr><th></th>` +
+    runs.map((r, i) => `<th${sep(i)}>${r.name.replace("（", "<br>（")}</th>`).join("") + `</tr></thead>`;
+  let score = "";
+  DATASETS.forEach((d, k) => {
+    score += `<tr><td>${d}</td>` + runs.map((r, i) => `<td${sep(i)}>${r.ds[k]}<span class="cellbar"><i style="width:${100 * r.ds[k] / 32}%"></i></span></td>`).join("") + "</tr>";
+  });
+  score += `<tr class="total"><td>総合（128 問）</td>` + runs.map((r, i) => `<td${sep(i)}>${r.correct}<span class="cellbar"><i style="width:${100 * r.correct / N}%"></i></span></td>`).join("") + "</tr>";
+  score += `<tr><td>正答率</td>` + runs.map((r, i) => `<td${sep(i)}>${pct(r.correct / N, 2)}</td>`).join("") + "</tr>";
+  const extra = rows => rows.map(([name, f]) => `<tr><td>${name}</td>` + runs.map((r, i) => `<td${sep(i)}>${f(r)}</td>`).join("") + "</tr>").join("");
+  return { head, score, extra };
+}
+(function () {
+  const t = tableParts(RUNS, MODELS);
+  document.getElementById("table-ds").innerHTML = t.head + "<tbody>" + t.score + "</tbody>";
+  document.getElementById("table-gen").innerHTML = t.head + "<tbody>" + t.extra([
+    ["平均生成トークン数", r => fmt(r.tokens)],
+    ["思考の強制終了（128 問中）", r => r.cut],
+    ["迷いを示す語句（思考 1,000 トークンあたり）", r => r.hes.toFixed(2)],
+    ["1 正答あたりの所要時間", r => r.sec.toFixed(1) + " 秒"],
+  ]) + "</tbody>";
+
+  const b = tableParts(BRUNS, BGROUPS.map(g => ({ key: g.key, title: g.key })));
+  document.getElementById("table-budget").innerHTML = b.head + "<tbody>" + b.score + b.extra([
+    ["思考トークン数の平均", r => fmt(r.think)],
+    ["思考の強制終了（128 問中）", r => r.cut],
+  ]) + "</tbody>";
+})();
+
+// ---- tooltip for rows (pointer and keyboard)
+(function () {
+  const tip = document.getElementById("tip");
+  const show = (target, x, y) => {
+    tip.textContent = target.dataset.tip;
+    tip.classList.add("on");
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - w - 8)) + "px";
+    tip.style.top = Math.max(8, y - h - 12 < 8 ? y + 18 : y - h - 12) + "px";
+  };
+  const hide = () => tip.classList.remove("on");
+  document.querySelectorAll("[data-tip]").forEach(row => {
+    row.addEventListener("pointermove", e => show(row, e.clientX, e.clientY));
+    row.addEventListener("pointerleave", hide);
+    row.addEventListener("focus", () => { const b = row.getBoundingClientRect(); show(row, b.left + b.width / 2, b.top); });
+    row.addEventListener("blur", hide);
+  });
+  addEventListener("scroll", hide, { passive: true });
+})();
+</script>
+</body>
+</html>
